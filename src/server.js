@@ -1,36 +1,39 @@
+import express from "express"
+import cors from "cors"
 
-const express = require("express")
-const cors = require("cors")
-require('dotenv').config()
+import pool from "./database.js"
+import usuariosRoutes from "./routes/usuarios.routes.js"
 
-const pool = require("./database")
 const app = express()
 
 app.use(cors())
 app.use(express.json())
 
 
-app.get('/', (req,res) =>{
+app.get("/", (req, res) => {
     res.json({
-        mensagem:"API do aplicativo de Clínica Médica está funcionando corretamente!"
+        mensagem: "API do aplicativo de Clínica Médica está funcionando corretamente!"
     })
 })
 
-app.get("/testeConexao", async(req,res) =>{
-    try{
+app.get("/testeConexao", async (req, res) => {
+    try {
         const [resultado] = await pool.query("SELECT 1 AS teste")
 
         res.json({
-            mensaem:"Banco de dados está conectado corretamente",
+            mensagem: "Banco de dados está conectado corretamente",
             resultado
         })
-    } catch(error){
+    } catch (error) {
         console.error(error)
         res.status(500).json({
-            erro:"Erro ao se conectar com o banco de dados"
+            erro: "Erro ao se conectar com o banco de dados"
         })
     }
 })
+
+// Rotas de usuários (cadastro, listagem, busca por id)
+app.use("/usuarios", usuariosRoutes)
 
 
 app.listen(3000, () => {

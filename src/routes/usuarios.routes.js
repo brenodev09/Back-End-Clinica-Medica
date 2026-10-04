@@ -1,15 +1,19 @@
 import express from "express"
 import bcrypt from "bcryptjs"
-import db from "../database"
-import jwt from "jsonwebtoken"
-import { autenticarToken } from "../middlewares/autenticacao"
-import upload from "../../config/multer"
+import db from "../database.js"
+import { autenticarToken } from "../middlewares/autenticacao.js"
 
 const router = express.Router()
 
+// Colunas que podem ser devolvidas ao cliente (nunca incluir a senha)
+const COLUNAS_PUBLICAS =
+    "id, nome, email, telefone, cpf, data_nascimento, sexo, foto_perfil, tipo, ativo, criado_em, atualizado_em"
+
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
+
 router.get("/", autenticarToken, async (req, res) => {
     try {
-        const sql = 'select * from usuarios order by id desc'
+        const sql = `select ${COLUNAS_PUBLICAS} from usuarios order by id desc`
 
         const [usuarios] = await db.query(sql)
 
@@ -27,17 +31,17 @@ router.get("/:id", autenticarToken, async (req, res) => {
 
     try {
         const { id } = req.params
-        const sql = 'select * from usuarios where id = ?'
+        const sql = `select ${COLUNAS_PUBLICAS} from usuarios where id = ?`
 
         const [resultado] = await db.query(sql, [id])
 
-        if (resultado.affectedRows === 0) {
-            return res.status(400).json({
+        if (resultado.length === 0) {
+            return res.status(404).json({
                 mensagem: "Usuário não encontrado"
             })
         }
 
-        return res.json(resultado, [0])
+        return res.json(resultado[0])
     } catch (error) {
         console.error(error)
         return res.status(500).json({
@@ -48,40 +52,70 @@ router.get("/:id", autenticarToken, async (req, res) => {
 
 
 // cadastro do usuario no sistema
-router.post("/", async(req, res) =>{
-    try{
+router.post("/", async (req, res) => {
+    try {
         const corpo = req.body || {}
-        const nome = corpo.nome ?? corpo.name
-        const email = String(corpo.email ?? "").trim().toLocaleLowerCase()
-        const senha = corpo.senha ?? corpo.password
+        const nome = String(corpo.nome ?? corpo.name ?? "").trim()
+        const email = String(corpo.email ?? "").trim().toLowerCase()
+        const senha = String(corpo.senha ?? corpo.password ?? "")
 
-        if(!nome || !email || !senha) {
+        if (!nome || !email || !senha) {
             return res.status(400).json({
-                erro:"Preencha todos os campos para finalizar o cadastro"
+                erro: "Preencha todos os campos para finalizar o cadastro"
             })
         }
 
+        if (nome.length < 3) {
+            return res.status(400).json({
+                erro: "Informe seu nome completo"
+            })
+        }
+
+        if (!EMAIL_REGEX.test(email)) {
+            return res.status(400).json({
+                erro: "Informe um e-mail válido"
+            })
+        }
+
+        if (senha.length < 8) {
+            return res.status(400).json({
+                erro: "A senha deve ter no mínimo 8 caracteres"
+            })
+        }
 
         const [usuarioExiste] = await db.query('select id from usuarios where email = ?', [email])
-        if(usuarioExiste.lenght > 0 ){
-            return res.status(400).json({
-                mensagem:"Este email ja esta cadastrado!"
+        if (usuarioExiste.length > 0) {
+            return res.status(409).json({
+                mensagem: "Este e-mail já está cadastrado!"
             })
         }
 
         const senhaCriptografada = await bcrypt.hash(senha, 10)
+
+        // telefone, cpf, data_nascimento, sexo e foto_perfil aceitam NULL,
+        // e "tipo" assume 'paciente' por padrão no banco.
         const sql = 'insert into usuarios(nome, email, senha) values (?,?,?)'
 
-        const [resultado] = await db.query(sql,[nome,email,senhaCriptografada])
+        const [resultado] = await db.query(sql, [nome, email, senhaCriptografada])
         const [usuarioCriado] = await db.query(
-        'select id, nome, email, tipo, ativo, criado_em, atualizado_em from usuarios where id = ?', [resultado.insertId])
+            `select ${COLUNAS_PUBLICAS} from usuarios where id = ?`, [resultado.insertId])
 
         return res.status(201).json(usuarioCriado[0])
 
-    } catch(error){
+    } catch (error) {
+        // Duas requisições simultâneas com o mesmo e-mail passam pela checagem acima,
+        // mas o índice UNIQUE do banco barra a segunda.
+        if (error.code === "ER_DUP_ENTRY") {
+            return res.status(409).json({
+                mensagem: "Este e-mail já está cadastrado!"
+            })
+        }
+
         console.error(error)
         return res.status(500).json({
-            erro:"Erro ao cadastrar o usuário"
+            erro: "Erro ao cadastrar o usuário"
         })
     }
 })
+
+export default router
