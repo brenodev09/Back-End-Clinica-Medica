@@ -2,6 +2,7 @@ import express from "express"
 
 import usuariosRoutes from "../routes/usuarios.routes.js"
 
+
 const routes = express.Router()
 
 routes.get("/", (req,res) =>{
