@@ -7,10 +7,30 @@ import { autenticarToken } from "../middlewares/autenticacao.js"
 const router = express.Router()
 
 // Colunas que podem ser devolvidas ao cliente (nunca incluir a senha)
+// data_nascimento sai como texto 'YYYY-MM-DD' para evitar deslocamento de fuso horário no JSON
 const COLUNAS_PUBLICAS =
-    "id, nome, email, telefone, cpf, data_nascimento, sexo, foto_perfil, tipo, ativo, criado_em, atualizado_em"
+    "id, nome, email, telefone, cpf, DATE_FORMAT(data_nascimento, '%Y-%m-%d') as data_nascimento, sexo, foto_perfil, tipo, ativo, criado_em, atualizado_em"
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
+
+// AJUSTE conforme os valores aceitos pela coluna "sexo" no seu banco
+// (confira com: SHOW COLUMNS FROM usuarios LIKE 'sexo';)
+const SEXOS_VALIDOS = ["Feminino", "Masculino", "Outro"]
+
+function dataIsoValida(texto) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(texto)) return false
+
+    const [ano, mes, dia] = texto.split("-").map(Number)
+    const data = new Date(Date.UTC(ano, mes - 1, dia))
+
+    return (
+        ano >= 1900 &&
+        data.getUTCFullYear() === ano &&
+        data.getUTCMonth() === mes - 1 &&
+        data.getUTCDate() === dia &&
+        data <= new Date()
+    )
+}
 
 router.get("/", autenticarToken, async (req, res) => {
     try {
@@ -195,6 +215,131 @@ router.post("/login", async (req, res) => {
         console.error(error)
         return res.status(500).json({
             erro: "Erro ao fazer login"
+        })
+    }
+})
+
+
+// edição dos dados do usuario
+router.put("/:id", autenticarToken, async (req, res) => {
+    try {
+        const corpo = req.body || {}
+        const { id } = req.params
+
+        const nome = String(corpo.nome ?? corpo.name ?? "").trim()
+        const email = String(corpo.email ?? "").trim().toLowerCase()
+        const senha = String(corpo.senha ?? "")
+
+        if (!nome || !email) {
+            return res.status(400).json({
+                erro: "Nome e email são obrigatórios para atualizar os dados do seu perfil"
+            })
+        }
+
+        if (nome.length < 3) {
+            return res.status(400).json({
+                erro: "Informe seu nome completo"
+            })
+        }
+
+        if (!EMAIL_REGEX.test(email)) {
+            return res.status(400).json({
+                erro: "Informe um e-mail válido"
+            })
+        }
+
+        const campos = ["nome = ?", "email = ?"]
+        const parametros = [nome, email]
+
+        if (senha) {
+            if (senha.length < 8) {
+                return res.status(400).json({
+                    erro: "A senha deve ter no mínimo 8 caracteres"
+                })
+            }
+
+            campos.push("senha = ?")
+            parametros.push(await bcrypt.hash(senha, 10))
+        }
+
+        if (corpo.telefone !== undefined) {
+            const telefone = String(corpo.telefone ?? "").replace(/\D/g, "")
+
+            if (telefone && (telefone.length < 10 || telefone.length > 11)) {
+                return res.status(400).json({
+                    erro: "Informe um telefone válido com DDD"
+                })
+            }
+
+            campos.push("telefone = ?")
+            parametros.push(telefone || null)
+        }
+
+        if (corpo.data_nascimento !== undefined) {
+            const dataNascimento = String(corpo.data_nascimento ?? "").trim()
+
+            if (dataNascimento && !dataIsoValida(dataNascimento)) {
+                return res.status(400).json({
+                    erro: "Informe uma data de nascimento válida"
+                })
+            }
+
+            campos.push("data_nascimento = ?")
+            parametros.push(dataNascimento || null)
+        }
+
+        if (corpo.sexo !== undefined) {
+            const sexo = String(corpo.sexo ?? "").trim()
+
+            if (sexo && !SEXOS_VALIDOS.includes(sexo)) {
+                return res.status(400).json({
+                    erro: "Opção de sexo inválida"
+                })
+            }
+
+            campos.push("sexo = ?")
+            parametros.push(sexo || null)
+        }
+
+        const [emailExistente] = await db.query(
+            "select id from usuarios where email = ? and id <> ?",
+            [email, id]
+        )
+
+        if (emailExistente.length > 0) {
+            return res.status(409).json({
+                erro: "Este e-mail já está em uso"
+            })
+        }
+
+        const sql = `update usuarios set ${campos.join(", ")}, atualizado_em = CURRENT_TIMESTAMP where id = ?`
+        parametros.push(id)
+
+        const [resultadoUser] = await db.query(sql, parametros)
+
+        if (resultadoUser.affectedRows === 0) {
+            return res.status(404).json({
+                erro: "Usuário não encontrado"
+            })
+        }
+
+        const [usuarioEditado] = await db.query(
+            `select ${COLUNAS_PUBLICAS} from usuarios where id = ?`,
+            [id]
+        )
+
+        return res.json(usuarioEditado[0])
+
+    } catch (error) {
+        if (error.code === "ER_DUP_ENTRY") {
+            return res.status(409).json({
+                erro: "Este e-mail já está em uso"
+            })
+        }
+
+        console.error(error)
+        return res.status(500).json({
+            erro: "Erro ao editar os dados do perfil"
         })
     }
 })
