@@ -3,11 +3,16 @@ import cors from "cors"
 
 import pool from "./database.js"
 import usuariosRoutes from "./routes/usuarios.routes.js"
+import { pastaUsuarios, pastaMedicos } from "./config/multer.js"
+
+
 
 const app = express()
 
 app.use(cors())
 app.use(express.json())
+app.use("/uploads/usuarios", express.static(pastaUsuarios))
+app.use("/uploads/medicos", express.static(pastaMedicos))
 
 
 app.get("/", (req, res) => {

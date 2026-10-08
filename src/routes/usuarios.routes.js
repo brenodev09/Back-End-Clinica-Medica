@@ -1,8 +1,12 @@
 import express from "express"
 import bcrypt from "bcryptjs"
 import jwt from "jsonwebtoken"
+import fs from "fs"
+import path from "path"
 import db from "../database.js"
 import { autenticarToken } from "../middlewares/autenticacao.js"
+// AJUSTE o caminho se o seu multer.js estiver em outra pasta
+import upload, { pastaUsuarios } from "../config/multer.js"
 
 const router = express.Router()
 
@@ -13,9 +17,13 @@ const COLUNAS_PUBLICAS =
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
 
-// AJUSTE conforme os valores aceitos pela coluna "sexo" no seu banco
-// (confira com: SHOW COLUMNS FROM usuarios LIKE 'sexo';)
-const SEXOS_VALIDOS = ["Feminino", "Masculino", "Outro"]
+// Mesmos valores do ENUM da tabela (minúsculos)
+const SEXOS_VALIDOS = ["masculino", "feminino", "outro"]
+
+
+/* ---------------------------- Funções auxiliares ---------------------------- */
+
+const apenasDigitos = (valor) => String(valor ?? "").replace(/\D/g, "")
 
 function dataIsoValida(texto) {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(texto)) return false
@@ -32,13 +40,116 @@ function dataIsoValida(texto) {
     )
 }
 
-router.get("/", autenticarToken, async (req, res) => {
+// Confere os dois dígitos verificadores do CPF (recebe só números)
+function cpfValido(cpf) {
+    // 11 dígitos e não pode ser tudo igual (111.111.111-11 etc.)
+    if (cpf.length !== 11 || /^(\d)\1{10}$/.test(cpf)) return false
+
+    const calcularDigito = (quantidade) => {
+        let soma = 0
+        for (let i = 0; i < quantidade; i++) {
+            soma += Number(cpf[i]) * (quantidade + 1 - i)
+        }
+        const resto = (soma * 10) % 11
+        return resto === 10 ? 0 : resto
+    }
+
+    return calcularDigito(9) === Number(cpf[9]) && calcularDigito(10) === Number(cpf[10])
+}
+
+// Descobre qual campo UNIQUE deu erro (email, cpf ou telefone)
+function mensagemDuplicado(error) {
+    const chave = (error.sqlMessage || "").match(/for key '(?:\w+\.)?(\w+)'/)?.[1]
+
+    if (chave === "cpf") return "Este CPF já está cadastrado"
+    if (chave === "telefone") return "Este telefone já está cadastrado"
+    return "Este e-mail já está cadastrado"
+}
+
+// No banco guardamos só o caminho (/uploads/usuarios/arquivo.jpg).
+// Ao responder, montamos o endereço completo para o app conseguir abrir a imagem.
+function comUrlDaFoto(req, usuario) {
+    if (usuario && usuario.foto_perfil) {
+        usuario.foto_perfil = `${req.protocol}://${req.get("host")}${usuario.foto_perfil}`
+    }
+    return usuario
+}
+
+// Apaga a foto antiga do disco (basename impede sair da pasta de uploads)
+function apagarFoto(caminho) {
+    if (!caminho) return
+
+    fs.unlink(path.join(pastaUsuarios, path.basename(caminho)), () => { })
+}
+
+// Lê os dados do token (o autenticarToken já garantiu que ele é válido)
+function dadosDoToken(req) {
+    try {
+        const token = (req.headers.authorization || "").replace("Bearer ", "")
+        return jwt.verify(token, process.env.JWT_SECRET)
+    } catch (error) {
+        return null
+    }
+}
+
+// Só um administrador pode passar
+function apenasAdmin(req, res, next) {
+    const logado = dadosDoToken(req)
+
+    if (!logado) {
+        return res.status(401).json({ erro: "Token inválido" })
+    }
+
+    if (logado.tipo !== "admin") {
+        return res.status(403).json({ erro: "Acesso permitido apenas para administradores" })
+    }
+
+    next()
+}
+
+// Só o próprio usuário (ou um administrador) pode passar
+function apenasDonoOuAdmin(req, res, next) {
+    const logado = dadosDoToken(req)
+
+    if (!logado) {
+        return res.status(401).json({ erro: "Token inválido" })
+    }
+
+    const ehDono = String(logado.id) === String(req.params.id)
+
+    if (!ehDono && logado.tipo !== "admin") {
+        return res.status(403).json({ erro: "Você não tem permissão para acessar este perfil" })
+    }
+
+    next()
+}
+
+// Recebe a imagem e devolve erro amigável (formato inválido, arquivo grande demais)
+function receberFoto(req, res, next) {
+    upload.single("foto")(req, res, (erro) => {
+        if (erro) {
+            const mensagem = erro.code === "LIMIT_FILE_SIZE"
+                ? "A imagem deve ter no máximo 5 MB"
+                : erro.message
+
+            return res.status(400).json({ erro: mensagem })
+        }
+
+        next()
+    })
+}
+
+
+/* --------------------------------- Rotas --------------------------------- */
+
+// lista todos os usuários (somente administrador)
+router.get("/", autenticarToken, apenasAdmin, async (req, res) => {
     try {
         const sql = `select ${COLUNAS_PUBLICAS} from usuarios order by id desc`
 
         const [usuarios] = await db.query(sql)
 
-        return res.json(usuarios)
+        return res.json(usuarios.map((usuario) => comUrlDaFoto(req, usuario)))
 
     } catch (error) {
         console.error(error)
@@ -48,7 +159,8 @@ router.get("/", autenticarToken, async (req, res) => {
     }
 })
 
-router.get("/:id", autenticarToken, async (req, res) => {
+// busca um usuário (o próprio ou admin)
+router.get("/:id", autenticarToken, apenasDonoOuAdmin, async (req, res) => {
 
     try {
         const { id } = req.params
@@ -58,11 +170,11 @@ router.get("/:id", autenticarToken, async (req, res) => {
 
         if (resultado.length === 0) {
             return res.status(404).json({
-                mensagem: "Usuário não encontrado"
+                erro: "Usuário não encontrado"
             })
         }
 
-        return res.json(resultado[0])
+        return res.json(comUrlDaFoto(req, resultado[0]))
     } catch (error) {
         console.error(error)
         return res.status(500).json({
@@ -72,15 +184,19 @@ router.get("/:id", autenticarToken, async (req, res) => {
 })
 
 
-// cadastro do usuario no sistema
+// cadastro do usuario no sistema (sempre entra como "paciente", que é o padrão do banco)
 router.post("/", async (req, res) => {
     try {
         const corpo = req.body || {}
         const nome = String(corpo.nome ?? corpo.name ?? "").trim()
         const email = String(corpo.email ?? "").trim().toLowerCase()
         const senha = String(corpo.senha ?? corpo.password ?? "")
+        const telefone = apenasDigitos(corpo.telefone)
+        const cpf = apenasDigitos(corpo.cpf)
+        const dataNascimento = String(corpo.data_nascimento ?? "").trim()
+        const sexo = String(corpo.sexo ?? "").trim().toLowerCase()
 
-        if (!nome || !email || !senha) {
+        if (!nome || !email || !senha || !telefone || !cpf || !dataNascimento || !sexo) {
             return res.status(400).json({
                 erro: "Preencha todos os campos para finalizar o cadastro"
             })
@@ -104,31 +220,51 @@ router.post("/", async (req, res) => {
             })
         }
 
-        const [usuarioExiste] = await db.query('select id from usuarios where email = ?', [email])
-        if (usuarioExiste.length > 0) {
-            return res.status(409).json({
-                mensagem: "Este e-mail já está cadastrado!"
+        if (telefone.length < 10 || telefone.length > 11) {
+            return res.status(400).json({
+                erro: "Informe um telefone válido com DDD"
+            })
+        }
+
+        if (!cpfValido(cpf)) {
+            return res.status(400).json({
+                erro: "Informe um CPF válido"
+            })
+        }
+
+        if (!dataIsoValida(dataNascimento)) {
+            return res.status(400).json({
+                erro: "Informe uma data de nascimento válida"
+            })
+        }
+
+        if (!SEXOS_VALIDOS.includes(sexo)) {
+            return res.status(400).json({
+                erro: "Opção de sexo inválida"
             })
         }
 
         const senhaCriptografada = await bcrypt.hash(senha, 10)
 
-        // telefone, cpf, data_nascimento, sexo e foto_perfil aceitam NULL,
-        // e "tipo" assume 'paciente' por padrão no banco.
-        const sql = 'insert into usuarios(nome, email, senha) values (?,?,?)'
+        // foto_perfil fica vazia (é enviada depois, pelo perfil)
+        // tipo = 'paciente' e ativo = true são os padrões do banco
+        const sql = `insert into usuarios (nome, email, senha, telefone, cpf, data_nascimento, sexo)
+                     values (?,?,?,?,?,?,?)`
 
-        const [resultado] = await db.query(sql, [nome, email, senhaCriptografada])
+        const [resultado] = await db.query(sql, [
+            nome, email, senhaCriptografada, telefone, cpf, dataNascimento, sexo
+        ])
+
         const [usuarioCriado] = await db.query(
             `select ${COLUNAS_PUBLICAS} from usuarios where id = ?`, [resultado.insertId])
 
         return res.status(201).json(usuarioCriado[0])
 
     } catch (error) {
-        // Duas requisições simultâneas com o mesmo e-mail passam pela checagem acima,
-        // mas o índice UNIQUE do banco barra a segunda.
+        // email, cpf e telefone são UNIQUE no banco: ele mesmo barra os repetidos
         if (error.code === "ER_DUP_ENTRY") {
             return res.status(409).json({
-                mensagem: "Este e-mail já está cadastrado!"
+                erro: mensagemDuplicado(error)
             })
         }
 
@@ -140,7 +276,7 @@ router.post("/", async (req, res) => {
 })
 
 
-// login do usuario
+// login do usuario (somente e-mail e senha)
 router.post("/login", async (req, res) => {
     try {
         const corpo = req.body || {}
@@ -160,8 +296,9 @@ router.post("/login", async (req, res) => {
             })
         }
 
+        // Já busca o usuário completo para o app guardar todos os dados
         const [usuarios] = await db.query(
-            "select id, nome, email, senha, tipo, ativo from usuarios where email = ?",
+            `select ${COLUNAS_PUBLICAS}, senha from usuarios where email = ?`,
             [email]
         )
 
@@ -200,14 +337,11 @@ router.post("/login", async (req, res) => {
             }
         )
 
+        // O hash da senha nunca sai do servidor
+        delete usuario.senha
+
         return res.json({
-            usuario: {
-                id: usuario.id,
-                nome: usuario.nome,
-                email: usuario.email,
-                tipo: usuario.tipo,
-                ativo: usuario.ativo
-            },
+            usuario: comUrlDaFoto(req, usuario),
             token
         })
 
@@ -221,7 +355,8 @@ router.post("/login", async (req, res) => {
 
 
 // edição dos dados do usuario
-router.put("/:id", autenticarToken, async (req, res) => {
+// (CPF, tipo e ativo não são editados por aqui; a foto tem rota própria)
+router.put("/:id", autenticarToken, apenasDonoOuAdmin, async (req, res) => {
     try {
         const corpo = req.body || {}
         const { id } = req.params
@@ -248,6 +383,7 @@ router.put("/:id", autenticarToken, async (req, res) => {
             })
         }
 
+        // Monta o UPDATE só com o que foi enviado
         const campos = ["nome = ?", "email = ?"]
         const parametros = [nome, email]
 
@@ -263,7 +399,7 @@ router.put("/:id", autenticarToken, async (req, res) => {
         }
 
         if (corpo.telefone !== undefined) {
-            const telefone = String(corpo.telefone ?? "").replace(/\D/g, "")
+            const telefone = apenasDigitos(corpo.telefone)
 
             if (telefone && (telefone.length < 10 || telefone.length > 11)) {
                 return res.status(400).json({
@@ -289,7 +425,7 @@ router.put("/:id", autenticarToken, async (req, res) => {
         }
 
         if (corpo.sexo !== undefined) {
-            const sexo = String(corpo.sexo ?? "").trim()
+            const sexo = String(corpo.sexo ?? "").trim().toLowerCase()
 
             if (sexo && !SEXOS_VALIDOS.includes(sexo)) {
                 return res.status(400).json({
@@ -301,18 +437,8 @@ router.put("/:id", autenticarToken, async (req, res) => {
             parametros.push(sexo || null)
         }
 
-        const [emailExistente] = await db.query(
-            "select id from usuarios where email = ? and id <> ?",
-            [email, id]
-        )
-
-        if (emailExistente.length > 0) {
-            return res.status(409).json({
-                erro: "Este e-mail já está em uso"
-            })
-        }
-
-        const sql = `update usuarios set ${campos.join(", ")}, atualizado_em = CURRENT_TIMESTAMP where id = ?`
+        // atualizado_em muda sozinho (ON UPDATE CURRENT_TIMESTAMP na tabela)
+        const sql = `update usuarios set ${campos.join(", ")} where id = ?`
         parametros.push(id)
 
         const [resultadoUser] = await db.query(sql, parametros)
@@ -323,23 +449,95 @@ router.put("/:id", autenticarToken, async (req, res) => {
             })
         }
 
+        // Devolve o usuário completo (com id), senão o app perde o id da sessão
         const [usuarioEditado] = await db.query(
             `select ${COLUNAS_PUBLICAS} from usuarios where id = ?`,
             [id]
         )
 
-        return res.json(usuarioEditado[0])
+        return res.json(comUrlDaFoto(req, usuarioEditado[0]))
 
     } catch (error) {
         if (error.code === "ER_DUP_ENTRY") {
             return res.status(409).json({
-                erro: "Este e-mail já está em uso"
+                erro: mensagemDuplicado(error)
             })
         }
 
         console.error(error)
         return res.status(500).json({
             erro: "Erro ao editar os dados do perfil"
+        })
+    }
+})
+
+
+// troca a foto de perfil (o app envia o arquivo no campo "foto")
+router.put("/:id/foto", autenticarToken, apenasDonoOuAdmin, receberFoto, async (req, res) => {
+    try {
+        const { id } = req.params
+
+        if (!req.file) {
+            return res.status(400).json({
+                erro: "Envie uma imagem"
+            })
+        }
+
+        const novaFoto = `/uploads/usuarios/${req.file.filename}`
+
+        const [atual] = await db.query("select foto_perfil from usuarios where id = ?", [id])
+
+        if (atual.length === 0) {
+            apagarFoto(novaFoto)
+            return res.status(404).json({
+                erro: "Usuário não encontrado"
+            })
+        }
+
+        await db.query("update usuarios set foto_perfil = ? where id = ?", [novaFoto, id])
+
+        // Só apaga a antiga depois que a nova foi salva no banco
+        apagarFoto(atual[0].foto_perfil)
+
+        const [usuarioEditado] = await db.query(
+            `select ${COLUNAS_PUBLICAS} from usuarios where id = ?`,
+            [id]
+        )
+
+        return res.json(comUrlDaFoto(req, usuarioEditado[0]))
+
+    } catch (error) {
+        console.error(error)
+        return res.status(500).json({
+            erro: "Erro ao atualizar a foto de perfil"
+        })
+    }
+})
+
+
+// "excluir" conta: apenas desativa (ativo = false). Os dados ficam no banco
+// e o login já bloqueia contas desativadas.
+router.delete("/:id", autenticarToken, apenasDonoOuAdmin, async (req, res) => {
+    try {
+        const [resultado] = await db.query(
+            "update usuarios set ativo = false where id = ?",
+            [req.params.id]
+        )
+
+        if (resultado.affectedRows === 0) {
+            return res.status(404).json({
+                erro: "Usuário não encontrado"
+            })
+        }
+
+        return res.json({
+            mensagem: "Conta desativada com sucesso"
+        })
+
+    } catch (error) {
+        console.error(error)
+        return res.status(500).json({
+            erro: "Erro ao excluir a conta"
         })
     }
 })
