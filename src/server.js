@@ -4,6 +4,7 @@ import cors from "cors"
 import pool from "./database.js"
 import UsuariosRoutes from "./routes/usuarios.routes.js"
 import EspecialidadesRoutes from "./routes/especialidades.routes.js"
+import MedicosRoutes from "./routes/medicos.routes.js"
 import { pastaUsuarios, pastaMedicos, pastaEspecialidades } from "./config/multer.js"
 
 
@@ -42,6 +43,7 @@ app.get("/testeConexao", async (req, res) => {
 // Rotas de usuários (cadastro, listagem, busca por id)
 app.use("/usuarios", UsuariosRoutes)
 app.use("/especialidades", EspecialidadesRoutes)
+app.use("/medicos", MedicosRoutes)
 
 
 app.listen(3000, () => {
