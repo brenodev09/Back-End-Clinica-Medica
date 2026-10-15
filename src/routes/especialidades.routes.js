@@ -3,7 +3,7 @@ import express from "express"
 import fs from "fs"
 import path from "path"
 import db from "../database.js"
-import upload, { pastaEspecialidades } from "../../config/multer.js"
+import upload, { pastaEspecialidades } from "../config/multer.js"
 
 const router = express.Router()
 

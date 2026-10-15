@@ -2,7 +2,8 @@ import express from "express"
 import cors from "cors"
 
 import pool from "./database.js"
-import usuariosRoutes from "./routes/usuarios.routes.js"
+import UsuariosRoutes from "./routes/usuarios.routes.js"
+import EspecialidadesRoutes from "./routes/especialidades.routes.js"
 import { pastaUsuarios, pastaMedicos, pastaEspecialidades } from "./config/multer.js"
 
 
@@ -39,7 +40,8 @@ app.get("/testeConexao", async (req, res) => {
 })
 
 // Rotas de usuários (cadastro, listagem, busca por id)
-app.use("/usuarios", usuariosRoutes)
+app.use("/usuarios", UsuariosRoutes)
+app.use("/especialidades", EspecialidadesRoutes)
 
 
 app.listen(3000, () => {
