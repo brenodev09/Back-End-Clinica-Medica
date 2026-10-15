@@ -20,13 +20,27 @@ export const pastaMedicos = path.join(
     "medicos"
 )
 
+export const pastaEspecialidades = path.join(
+    raizProjeto,
+    "uploads",
+    "especialidades"
+)
+
+
+
 fs.mkdirSync(pastaUsuarios, { recursive: true })
 fs.mkdirSync(pastaMedicos, { recursive: true })
+fs.mkdirSync(pastaEspecialidades, { recursive: true })
+
 
 const storage = multer.diskStorage({
     destination: (req, file, cb) => {
 
         const tipo = req.body.tipoUpload
+
+         if (tipo === "especialidade") {
+        return cb(null, pastaEspecialidades)
+    }
 
         if (tipo === "medico") {
             return cb(null, pastaMedicos)

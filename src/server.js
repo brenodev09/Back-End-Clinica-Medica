@@ -3,7 +3,7 @@ import cors from "cors"
 
 import pool from "./database.js"
 import usuariosRoutes from "./routes/usuarios.routes.js"
-import { pastaUsuarios, pastaMedicos } from "./config/multer.js"
+import { pastaUsuarios, pastaMedicos, pastaEspecialidades } from "./config/multer.js"
 
 
 
@@ -13,6 +13,7 @@ app.use(cors())
 app.use(express.json())
 app.use("/uploads/usuarios", express.static(pastaUsuarios))
 app.use("/uploads/medicos", express.static(pastaMedicos))
+app.use("/uploads/especialidades", express.static(pastaEspecialidades))
 
 
 app.get("/", (req, res) => {
