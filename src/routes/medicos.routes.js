@@ -7,10 +7,30 @@ import { autenticarToken } from "../middlewares/autenticacao.js"
 
 const router = express.Router()
 
+// médico + dados da conta (usuarios) + nome da especialidade; nunca devolve a senha
+const SELECT_MEDICO = `
+    select
+        m.id,
+        m.usuario_id,
+        u.nome,
+        u.email,
+        u.telefone,
+        u.cpf,
+        u.foto_perfil as foto,
+        u.ativo,
+        m.crm,
+        m.uf_crm,
+        m.especialidade_id,
+        e.nome as especialidade
+    from medicos m
+    inner join usuarios u on u.id = m.usuario_id
+    left join especialidades e on e.id = m.especialidade_id
+`
+
 
 router.get("/", autenticarToken, apenasAdmin, async (req, res) =>{
     try{
-        const sql = `select * from medicos order by id desc`
+        const sql = `${SELECT_MEDICO} order by m.id desc`
 
         const [medicos] = await db.query(sql)
 
@@ -27,7 +47,7 @@ router.get("/", autenticarToken, apenasAdmin, async (req, res) =>{
 router.get("/:id", autenticarToken, apenasAdmin, async (req, res) => {
     try{
         const {id} = req.params
-        const sql = `select * from medicos where id = ?`
+        const sql = `${SELECT_MEDICO} where m.id = ?`
 
         const [resultado] = await db.query(sql,[id])
 
