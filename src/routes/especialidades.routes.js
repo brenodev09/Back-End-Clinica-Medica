@@ -1,4 +1,3 @@
-
 import express from "express"
 import fs from "fs"
 import path from "path"
@@ -29,7 +28,7 @@ const uploadImagem = (req, res, next) => {
     })
 }
 
-const converterAtivo = (ativo) => (ativo === "true" || ativo === true || ativo === "1" ? 1 : 0)
+const converterAtivo = (ativo) => (ativo === "true" || ativo === true || ativo === "1" || ativo === 1 ? 1 : 0)
 
 // apaga um arquivo de imagem do disco (ignora se não existir)
 const apagarArquivo = (imagem) => {

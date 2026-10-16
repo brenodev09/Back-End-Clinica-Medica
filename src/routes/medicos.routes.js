@@ -1,8 +1,6 @@
 import express from "express"
-import fs from "fs"
-import path from "path"
+import bcrypt from "bcryptjs"
 import db from "../database.js"
-import upload,{pastaMedicos} from "../config/multer.js"
 import {apenasAdmin} from "../middlewares/autorizacao.js"
 import { autenticarToken } from "../middlewares/autenticacao.js"
 
@@ -206,3 +204,5 @@ router.post("/", autenticarToken, apenasAdmin, async (req, res) => {
 });
 
 
+
+export default router
