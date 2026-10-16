@@ -1,7 +1,7 @@
 import express from "express"
 import bcrypt from "bcryptjs"
 import db from "../database.js"
-import {apenasAdmin} from "../middlewares/autorizacao.js"
+import { apenasAdmin } from "../middlewares/autorizacao.js"
 import { autenticarToken } from "../middlewares/autenticacao.js"
 
 
@@ -28,42 +28,42 @@ const SELECT_MEDICO = `
 `
 
 
-router.get("/", autenticarToken, apenasAdmin, async (req, res) =>{
-    try{
+router.get("/", autenticarToken, apenasAdmin, async (req, res) => {
+    try {
         const sql = `${SELECT_MEDICO} order by m.id desc`
 
         const [medicos] = await db.query(sql)
 
         return res.json(medicos)
-    } catch(error){
+    } catch (error) {
         console.error(error)
         return res.status(500).json({
-            erro:"Erro ao listar os médicos cadastrados no sistema"
+            erro: "Erro ao listar os médicos cadastrados no sistema"
         })
     }
 })
 
 
 router.get("/:id", autenticarToken, apenasAdmin, async (req, res) => {
-    try{
-        const {id} = req.params
+    try {
+        const { id } = req.params
         const sql = `${SELECT_MEDICO} where m.id = ?`
 
-        const [resultado] = await db.query(sql,[id])
+        const [resultado] = await db.query(sql, [id])
 
         if (resultado.length === 0) {
             return res.status(404).json({
-                erro:" Médico não cadastrado no sistema"
+                erro: " Médico não cadastrado no sistema"
             })
         }
 
         return res.json(resultado[0])
 
 
-    } catch(error){
+    } catch (error) {
         console.error(error)
         return res.status(500).json({
-            erro:"Erro ao buscar esse médico"
+            erro: "Erro ao buscar esse médico"
         })
     }
 })
@@ -222,6 +222,219 @@ router.post("/", autenticarToken, apenasAdmin, async (req, res) => {
         }
     }
 });
+
+
+
+/* ---------- EDITAR MÉDICO ---------- */
+router.put("/:id", autenticarToken, apenasAdmin, async (req, res) => {
+    let conexao;
+
+    try {
+        const id = Number(req.params.id);
+
+        const {
+            nome,
+            email,
+            telefone,
+            cpf,
+            crm,
+            uf_crm,
+            especialidade_id,
+            senha
+        } = req.body;
+
+        // 1. Validar o ID do médico
+        if (!Number.isInteger(id) || id <= 0) {
+            return res.status(400).json({
+                erro: "ID do médico inválido"
+            });
+        }
+
+        // 2. Validar os campos obrigatórios
+        if (
+            !nome?.trim() ||
+            !email?.trim() ||
+            !telefone?.trim() ||
+            !cpf?.trim() ||
+            !crm?.trim() ||
+            !uf_crm?.trim() ||
+            especialidade_id === undefined ||
+            especialidade_id === null ||
+            especialidade_id === ""
+        ) {
+            return res.status(400).json({
+                erro: "Preencha todos os campos obrigatórios"
+            });
+        }
+
+        // 3. Padronizar os dados recebidos
+        const nomeFormatado = nome.trim();
+        const emailFormatado = email.trim().toLowerCase();
+        const telefoneFormatado = telefone.trim();
+        const cpfFormatado = cpf.trim();
+        const crmFormatado = crm.trim();
+        const ufFormatada = uf_crm.trim().toUpperCase();
+        const especialidadeId = Number(especialidade_id);
+
+        // 4. Validar o e-mail
+        const emailValido =
+            /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailFormatado);
+
+        if (!emailValido) {
+            return res.status(400).json({
+                erro: "Informe um e-mail válido"
+            });
+        }
+
+        // 5. Validar a UF do CRM
+        if (!/^[A-Z]{2}$/.test(ufFormatada)) {
+            return res.status(400).json({
+                erro: "Informe uma UF válida com duas letras"
+            });
+        }
+
+        // 6. Validar a especialidade
+        if (
+            !Number.isInteger(especialidadeId) ||
+            especialidadeId <= 0
+        ) {
+            return res.status(400).json({
+                erro: "Especialidade inválida"
+            });
+        }
+
+        // 7. Validar a senha somente se ela for informada
+        if (
+            senha !== undefined &&
+            (typeof senha !== "string" || senha.length < 8)
+        ) {
+            return res.status(400).json({
+                erro: "A nova senha deve possuir pelo menos 8 caracteres"
+            });
+        }
+
+        // 8. Obter conexão e iniciar transação
+        conexao = await db.getConnection();
+        await conexao.beginTransaction();
+
+        // 9. Verificar se o médico existe e obter o usuario_id
+        const [medicosEncontrados] = await conexao.execute(
+            `SELECT id, usuario_id
+             FROM medicos
+             WHERE id = ?`,
+            [id]
+        );
+
+        if (medicosEncontrados.length === 0) {
+            await conexao.rollback();
+
+            return res.status(404).json({
+                erro: "Médico não cadastrado no sistema"
+            });
+        }
+
+        const usuarioId = medicosEncontrados[0].usuario_id;
+
+        // 10. Verificar se a especialidade existe e está ativa
+        const [especialidadesEncontradas] = await conexao.execute(
+            `SELECT id
+             FROM especialidades
+             WHERE id = ? AND ativo = TRUE`,
+            [especialidadeId]
+        );
+
+        if (especialidadesEncontradas.length === 0) {
+            await conexao.rollback();
+
+            return res.status(400).json({
+                erro: "Especialidade não encontrada ou inativa"
+            });
+        }
+
+        // 11. Atualizar os dados pessoais do usuário
+        await conexao.execute(
+            `UPDATE usuarios
+             SET nome = ?,
+                 email = ?,
+                 telefone = ?,
+                 cpf = ?
+             WHERE id = ? AND tipo = 'medico'`,
+            [
+                nomeFormatado,
+                emailFormatado,
+                telefoneFormatado,
+                cpfFormatado,
+                usuarioId
+            ]
+        );
+
+        // 12. Atualizar os dados profissionais do médico
+        await conexao.execute(
+            `UPDATE medicos
+             SET crm = ?,
+                 uf_crm = ?,
+                 especialidade_id = ?
+             WHERE id = ?`,
+            [
+                crmFormatado,
+                ufFormatada,
+                especialidadeId,
+                id
+            ]
+        );
+
+        // 13. Atualizar a senha somente se uma nova foi informada
+        if (senha !== undefined && senha !== "") {
+            const senhaHash = await bcrypt.hash(senha, 10);
+
+            await conexao.execute(
+                `UPDATE usuarios
+                 SET senha = ?
+                 WHERE id = ? AND tipo = 'medico'`,
+                [senhaHash, usuarioId]
+            );
+        }
+
+        // 14. Confirmar todas as alterações
+        await conexao.commit();
+
+        // 15. Buscar os dados atualizados sem retornar a senha
+        const [resultado] = await conexao.execute(
+            `${SELECT_MEDICO} WHERE m.id = ?`,
+            [id]
+        );
+
+        return res.status(200).json({
+            mensagem: "Médico atualizado com sucesso!",
+            medico: resultado[0]
+        });
+
+    } catch (error) {
+        // Desfazer alterações caso alguma operação falhe
+        if (conexao) {
+            await conexao.rollback();
+        }
+
+        console.error("Erro ao editar médico:", error);
+
+        // Tratar campos UNIQUE duplicados
+        if (error.code === "ER_DUP_ENTRY") {
+            return res.status(409).json({
+                erro: "Já existe um usuário com esse e-mail, CPF ou telefone, ou um médico com esse CRM e UF."
+            });
+        }
+
+        return res.status(500).json({
+            erro: "Erro ao atualizar os dados do médico"
+        });
+
+    } finally {
+        if (conexao) {
+            conexao.release();
+        }
+    }
+});
+
 
 
 
