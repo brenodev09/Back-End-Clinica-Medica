@@ -438,4 +438,65 @@ router.put("/:id", autenticarToken, apenasAdmin, async (req, res) => {
 
 
 
+/* ---------- ATIVAR / DESATIVAR MÉDICO ---------- */
+// Altera apenas usuarios.ativo (soft delete): o histórico de consultas é preservado
+router.patch("/:id/status", autenticarToken, apenasAdmin, async (req, res) => {
+    try {
+        const id = Number(req.params.id)
+        const { ativo } = req.body
+
+        if (!Number.isInteger(id) || id <= 0) {
+            return res.status(400).json({
+                erro: "ID do médico inválido"
+            })
+        }
+
+        if (typeof ativo !== "boolean") {
+            return res.status(400).json({
+                erro: "Informe o campo ativo como true ou false"
+            })
+        }
+
+        const [medicosEncontrados] = await db.query(
+            `SELECT usuario_id FROM medicos WHERE id = ?`,
+            [id]
+        )
+
+        if (medicosEncontrados.length === 0) {
+            return res.status(404).json({
+                erro: "Médico não cadastrado no sistema"
+            })
+        }
+
+        const usuarioId = medicosEncontrados[0].usuario_id
+
+        await db.query(
+            `UPDATE usuarios
+             SET ativo = ?
+             WHERE id = ? AND tipo = 'medico'`,
+            [ativo, usuarioId]
+        )
+
+        const [resultado] = await db.query(
+            `${SELECT_MEDICO} WHERE m.id = ?`,
+            [id]
+        )
+
+        return res.json({
+            mensagem: ativo
+                ? "Médico ativado com sucesso!"
+                : "Médico desativado com sucesso!",
+            medico: resultado[0]
+        })
+
+    } catch (error) {
+        console.error("Erro ao alterar status do médico:", error)
+        return res.status(500).json({
+            erro: "Erro ao alterar a situação do médico"
+        })
+    }
+})
+
+
+
 export default router
