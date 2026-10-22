@@ -5,6 +5,7 @@ import pool from "./database.js"
 import UsuariosRoutes from "./routes/usuarios.routes.js"
 import EspecialidadesRoutes from "./routes/especialidades.routes.js"
 import MedicosRoutes from "./routes/medicos.routes.js"
+import DiponibilidadesMedicoRoutes from "./routes/disponibilidadesMedicos.routes.js"
 import { pastaUsuarios, pastaMedicos, pastaEspecialidades } from "./config/multer.js"
 
 
@@ -44,7 +45,7 @@ app.get("/testeConexao", async (req, res) => {
 app.use("/usuarios", UsuariosRoutes)
 app.use("/especialidades", EspecialidadesRoutes)
 app.use("/medicos", MedicosRoutes)
-
+app.use("/disponibilidadesMedico", DiponibilidadesMedicoRoutes)
 
 app.listen(3000, () => {
     console.log("Servidor rodando na porta 3000")
