@@ -389,4 +389,90 @@ router.put("/:id", autenticarToken, async (req, res) => {
 });
 
 
+router.patch("/:id/desativar", autenticarToken, async (req, res) => {
+    try {
+        const disponibilidadeId = Number(req.params.id);
+
+        // Validar o ID
+        if (!Number.isInteger(disponibilidadeId) || disponibilidadeId <= 0) {
+            return res.status(400).json({
+                mensagem: "ID da disponibilidade inválido."
+            });
+        }
+
+        // Buscar a disponibilidade
+        const [disponibilidades] = await db.query(
+            `SELECT id, medico_id, ativo
+             FROM disponibilidades_medicos
+             WHERE id = ?`,
+            [disponibilidadeId]
+        );
+
+        if (disponibilidades.length === 0) {
+            return res.status(404).json({
+                mensagem: "Disponibilidade médica não encontrada."
+            });
+        }
+
+        const disponibilidade = disponibilidades[0];
+
+        // Verificar autenticação
+        if (!req.usuario) {
+            return res.status(401).json({
+                mensagem: "Usuário não autenticado."
+            });
+        }
+
+        // Verificar permissão
+        if (req.usuario.tipo === "medico") {
+            const [medicos] = await db.query(
+                `SELECT id
+                 FROM medicos
+                 WHERE usuario_id = ?`,
+                [req.usuario.id]
+            );
+
+            if (
+                medicos.length === 0 ||
+                medicos[0].id !== disponibilidade.medico_id
+            ) {
+                return res.status(403).json({
+                    mensagem: "Você não pode desativar a disponibilidade de outro médico."
+                });
+            }
+        } else if (req.usuario.tipo !== "admin") {
+            return res.status(403).json({
+                mensagem: "Você não tem permissão para realizar esta ação."
+            });
+        }
+
+        // Verificar se já está desativada
+        if (!disponibilidade.ativo) {
+            return res.status(400).json({
+                mensagem: "Esta disponibilidade já está desativada."
+            });
+        }
+
+        // Desativar a disponibilidade
+        await db.query(
+            `UPDATE disponibilidades_medicos
+             SET ativo = FALSE
+             WHERE id = ?`,
+            [disponibilidadeId]
+        );
+
+        return res.status(200).json({
+            mensagem: "Disponibilidade médica desativada com sucesso."
+        });
+
+    } catch (error) {
+        console.error("Erro ao desativar disponibilidade:", error);
+
+        return res.status(500).json({
+            mensagem: "Erro interno ao desativar a disponibilidade médica."
+        });
+    }
+});
+
+
 export default router;
