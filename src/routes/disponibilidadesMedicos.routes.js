@@ -5,6 +5,125 @@ import { autenticarToken } from "../middlewares/autenticacao.js";
 
 const router = express.Router();
 
+
+
+router.get("/", autenticarToken, async (req, res) => {
+    try {
+        // Verificar se o usuário pode acessar a listagem
+        if (!req.usuario) {
+            return res.status(401).json({
+                mensagem: "Usuário não autenticado."
+            });
+        }
+
+        if (
+            req.usuario.tipo !== "admin" &&
+            req.usuario.tipo !== "medico"
+        ) {
+            return res.status(403).json({
+                mensagem: "Você não tem permissão para visualizar as disponibilidades."
+            });
+        }
+
+        const { medico_id, ativo } = req.query;
+
+        let sql = `
+            SELECT
+                d.id,
+                d.medico_id,
+                u.nome AS nome_medico,
+                m.crm,
+                m.uf_crm,
+                e.nome AS especialidade,
+                d.dia_semana,
+                d.hora_inicio,
+                d.hora_fim,
+                d.duracao_consulta_minutos,
+                d.intervalo_minutos,
+                d.ativo,
+                d.criado_em,
+                d.atualizado_em
+            FROM disponibilidades_medicos d
+            INNER JOIN medicos m
+                ON m.id = d.medico_id
+            INNER JOIN usuarios u
+                ON u.id = m.usuario_id
+            INNER JOIN especialidades e
+                ON e.id = m.especialidade_id
+            WHERE 1 = 1
+        `;
+
+        const parametros = [];
+
+        // Médico só pode consultar as próprias disponibilidades
+        if (req.usuario.tipo === "medico") {
+            const [medicos] = await db.query(
+                `SELECT id
+                 FROM medicos
+                 WHERE usuario_id = ?`,
+                [req.usuario.id]
+            );
+
+            if (medicos.length === 0) {
+                return res.status(404).json({
+                    mensagem: "Cadastro de médico não encontrado."
+                });
+            }
+
+            sql += " AND d.medico_id = ?";
+            parametros.push(medicos[0].id);
+        } else if (medico_id !== undefined) {
+            const idMedico = Number(medico_id);
+
+            if (!Number.isInteger(idMedico) || idMedico <= 0) {
+                return res.status(400).json({
+                    mensagem: "ID do médico inválido."
+                });
+            }
+
+            sql += " AND d.medico_id = ?";
+            parametros.push(idMedico);
+        }
+
+        // Filtro opcional: ativo ou inativo
+        if (ativo !== undefined) {
+            if (ativo !== "true" && ativo !== "false") {
+                return res.status(400).json({
+                    mensagem: "O parâmetro ativo deve ser true ou false."
+                });
+            }
+
+            sql += " AND d.ativo = ?";
+            parametros.push(ativo === "true" ? 1 : 0);
+        }
+
+        sql += `
+            ORDER BY
+                d.medico_id ASC,
+                d.dia_semana ASC,
+                d.hora_inicio ASC
+        `;
+
+        const [disponibilidades] = await db.query(
+            sql,
+            parametros
+        );
+
+        return res.status(200).json(disponibilidades);
+
+    } catch (error) {
+        console.error(
+            "Erro ao listar disponibilidades médicas:",
+            error
+        );
+
+        return res.status(500).json({
+            mensagem: "Erro interno ao listar as disponibilidades médicas."
+        });
+    }
+});
+
+
 router.post("/", autenticarToken, async (req, res) => {
     try {
         const {
