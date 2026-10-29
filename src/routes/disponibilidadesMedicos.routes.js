@@ -186,4 +186,207 @@ router.post("/", autenticarToken, async (req, res) => {
     }
 });
 
+
+router.put("/:id", autenticarToken, async (req, res) => {
+    try {
+        const disponibilidadeId = Number(req.params.id);
+
+        // 1. Validar o ID da disponibilidade
+        if (
+            !Number.isInteger(disponibilidadeId) ||
+            disponibilidadeId <= 0
+        ) {
+            return res.status(400).json({
+                erro: "ID da disponibilidade inválido."
+            });
+        }
+
+        const {
+            dia_semana,
+            hora_inicio,
+            hora_fim,
+            duracao_consulta_minutos,
+            intervalo_minutos
+        } = req.body;
+
+        // 2. Validar os campos recebidos
+        if (
+            dia_semana === undefined ||
+            !hora_inicio ||
+            !hora_fim ||
+            duracao_consulta_minutos === undefined ||
+            intervalo_minutos === undefined
+        ) {
+            return res.status(400).json({
+                erro: "Preencha todos os campos da disponibilidade."
+            });
+        }
+
+        const dia = Number(dia_semana);
+        const duracao = Number(duracao_consulta_minutos);
+        const intervalo = Number(intervalo_minutos);
+
+        if (
+            !Number.isInteger(dia) ||
+            dia < 0 ||
+            dia > 6 ||
+            !Number.isInteger(duracao) ||
+            duracao <= 0 ||
+            !Number.isInteger(intervalo) ||
+            intervalo < 0
+        ) {
+            return res.status(400).json({
+                erro: "Os valores numéricos informados são inválidos."
+            });
+        }
+
+        // 3. Validar o formato e a ordem dos horários
+        const formatoHora =
+            /^([01]\d|2[0-3]):[0-5]\d(:[0-5]\d)?$/;
+
+        const converterParaSegundos = (hora) => {
+            const [h, m, s = 0] = hora.split(":").map(Number);
+            return h * 3600 + m * 60 + s;
+        };
+
+        if (
+            typeof hora_inicio !== "string" ||
+            typeof hora_fim !== "string" ||
+            !formatoHora.test(hora_inicio) ||
+            !formatoHora.test(hora_fim) ||
+            converterParaSegundos(hora_inicio) >=
+                converterParaSegundos(hora_fim)
+        ) {
+            return res.status(400).json({
+                erro: "Informe horários válidos e um fim posterior ao início."
+            });
+        }
+
+        // 4. Buscar a disponibilidade existente
+        const sqlBusca = `
+            SELECT id, medico_id
+            FROM disponibilidades_medicos
+            WHERE id = ?
+        `;
+
+        const [disponibilidades] = await db.query(
+            sqlBusca,
+            [disponibilidadeId]
+        );
+
+        if (disponibilidades.length === 0) {
+            return res.status(404).json({
+                erro: "Disponibilidade não encontrada."
+            });
+        }
+
+        const disponibilidadeAtual = disponibilidades[0];
+        const usuario = req.usuario;
+
+        if (!usuario) {
+            return res.status(401).json({
+                erro: "Usuário não autenticado."
+            });
+        }
+
+        // 5. Verificar as permissões do usuário
+        if (usuario.tipo === "medico") {
+            const sqlMedico = `
+                SELECT id
+                FROM medicos
+                WHERE usuario_id = ?
+            `;
+
+            const [medicos] = await db.query(
+                sqlMedico,
+                [usuario.id]
+            );
+
+            if (
+                medicos.length === 0 ||
+                Number(medicos[0].id) !==
+                    Number(disponibilidadeAtual.medico_id)
+            ) {
+                return res.status(403).json({
+                    erro: "Você só pode editar sua própria agenda."
+                });
+            }
+        } else if (usuario.tipo !== "admin") {
+            return res.status(403).json({
+                erro: "Você não tem permissão para editar disponibilidades."
+            });
+        }
+
+        // 6. Verificar conflitos com outras disponibilidades
+        const sqlConflito = `
+            SELECT id
+            FROM disponibilidades_medicos
+            WHERE medico_id = ?
+              AND dia_semana = ?
+              AND ativo = TRUE
+              AND id <> ?
+              AND hora_inicio < ?
+              AND hora_fim > ?
+        `;
+
+        const [conflitos] = await db.query(sqlConflito, [
+            disponibilidadeAtual.medico_id,
+            dia,
+            disponibilidadeId,
+            hora_fim,
+            hora_inicio
+        ]);
+
+        if (conflitos.length > 0) {
+            return res.status(409).json({
+                erro: "O período informado se sobrepõe a outra disponibilidade."
+            });
+        }
+
+        // 7. Atualizar a disponibilidade
+        // O medico_id original é preservado.
+        const sqlUpdate = `
+            UPDATE disponibilidades_medicos
+            SET
+                dia_semana = ?,
+                hora_inicio = ?,
+                hora_fim = ?,
+                duracao_consulta_minutos = ?,
+                intervalo_minutos = ?
+            WHERE id = ?
+        `;
+
+        await db.query(sqlUpdate, [
+            dia,
+            hora_inicio,
+            hora_fim,
+            duracao,
+            intervalo,
+            disponibilidadeId
+        ]);
+
+        // 8. Retornar os dados atualizados
+        return res.status(200).json({
+            mensagem: "Disponibilidade atualizada com sucesso!",
+            disponibilidade: {
+                id: disponibilidadeId,
+                medico_id: disponibilidadeAtual.medico_id,
+                dia_semana: dia,
+                hora_inicio,
+                hora_fim,
+                duracao_consulta_minutos: duracao,
+                intervalo_minutos: intervalo
+            }
+        });
+
+    } catch (error) {
+        console.error("Erro ao editar disponibilidade:", error);
+
+        return res.status(500).json({
+            erro: "Erro interno ao editar a disponibilidade."
+        });
+    }
+});
+
+
 export default router;
