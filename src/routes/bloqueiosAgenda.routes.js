@@ -5,6 +5,120 @@ import { autenticarToken } from "../middlewares/autenticacao.js";
 
 const router = express.Router();
 
+
+router.get("/", autenticarToken, async (req, res) => {
+    try {
+        const usuario = req.usuario;
+
+        // 1. Verificar autenticação
+        if (!usuario) {
+            return res.status(401).json({
+                erro: "Usuário não autenticado."
+            });
+        }
+
+        // 2. Verificar permissões
+        if (
+            usuario.tipo !== "admin" &&
+            usuario.tipo !== "medico"
+        ) {
+            return res.status(403).json({
+                erro: "Você não tem permissão para listar bloqueios de agenda."
+            });
+        }
+
+        // 3. Receber filtros
+        const { id_medico, data_inicio, data_fim } = req.query;
+
+        // 4. Consulta inicial
+        let sql = `
+            SELECT
+                b.id,
+                b.medico_id,
+                u.nome AS nome_medico,
+                b.data_hora_inicio,
+                b.data_hora_fim,
+                b.motivo,
+                b.ativo,
+                b.criado_por,
+                b.criado_em,
+                b.atualizado_em
+            FROM bloqueios_agenda b
+            INNER JOIN medicos m ON m.id = b.medico_id
+            INNER JOIN usuarios u ON u.id = m.usuario_id
+            WHERE 1 = 1
+        `;
+
+        const parametros = [];
+
+        // 5. Médico só pode consultar os próprios bloqueios
+        if (usuario.tipo === "medico") {
+
+            const sqlProprioMedico = `
+                SELECT id
+                FROM medicos
+                WHERE usuario_id = ?
+            `;
+
+            const [medicos] = await db.query(
+                sqlProprioMedico,
+                [usuario.id]
+            );
+
+            if (medicos.length === 0) {
+                return res.status(404).json({
+                    erro: "Cadastro de médico não encontrado."
+                });
+            }
+
+            sql += " AND b.medico_id = ?";
+            parametros.push(medicos[0].id);
+
+        } else if (id_medico !== undefined) {
+
+            // Administrador pode filtrar por médico
+            const idMedico = Number(id_medico);
+
+            if (!Number.isInteger(idMedico) || idMedico <= 0) {
+                return res.status(400).json({
+                    erro: "ID do médico inválido."
+                });
+            }
+
+            sql += " AND b.medico_id = ?";
+            parametros.push(idMedico);
+        }
+
+        // 6. Filtrar por data inicial
+        if (data_inicio) {
+            sql += " AND b.data_hora_inicio >= ?";
+            parametros.push(data_inicio);
+        }
+
+        // 7. Filtrar por data final
+        if (data_fim) {
+            sql += " AND b.data_hora_inicio <= ?";
+            parametros.push(data_fim);
+        }
+
+        // 8. Ordenar pelos bloqueios mais recentes
+        sql += " ORDER BY b.data_hora_inicio ASC";
+
+        // 9. Executar consulta
+        const [bloqueios] = await db.query(sql, parametros);
+
+        return res.status(200).json(bloqueios);
+
+    } catch (error) {
+        console.error("Erro ao listar bloqueios:", error);
+
+        return res.status(500).json({
+            erro: "Erro interno ao listar bloqueios de agenda."
+        });
+    }
+});
+
+
 router.post("/", autenticarToken, async (req, res) => {
     try {
         const {
