@@ -45,7 +45,7 @@ app.get("/testeConexao", async (req, res) => {
 app.use("/usuarios", UsuariosRoutes)
 app.use("/especialidades", EspecialidadesRoutes)
 app.use("/medicos", MedicosRoutes)
-app.use("/disponibilidadesMedico", DiponibilidadesMedicoRoutes)
+app.use("/disponibilidadesMedicos", DiponibilidadesMedicoRoutes)
 
 app.listen(3000, () => {
     console.log("Servidor rodando na porta 3000")

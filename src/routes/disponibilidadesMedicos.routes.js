@@ -507,6 +507,91 @@ router.put("/:id", autenticarToken, async (req, res) => {
     }
 });
 
+router.patch("/:id/ativar", autenticarToken, async (req, res) => {
+    try {
+        const disponibilidadeId = Number(req.params.id);
+
+        if (!Number.isInteger(disponibilidadeId) || disponibilidadeId <= 0) {
+            return res.status(400).json({ mensagem: "ID da disponibilidade inválido." });
+        }
+
+        const [disponibilidades] = await db.query(
+            `SELECT id, medico_id, dia_semana, hora_inicio, hora_fim, ativo
+             FROM disponibilidades_medicos
+             WHERE id = ?`,
+            [disponibilidadeId]
+        );
+
+        if (disponibilidades.length === 0) {
+            return res.status(404).json({ mensagem: "Disponibilidade médica não encontrada." });
+        }
+
+        const disponibilidade = disponibilidades[0];
+
+        if (!req.usuario) {
+            return res.status(401).json({ mensagem: "Usuário não autenticado." });
+        }
+
+        if (req.usuario.tipo === "medico") {
+            const [medicos] = await db.query(
+                `SELECT id FROM medicos WHERE usuario_id = ?`,
+                [req.usuario.id]
+            );
+
+            if (medicos.length === 0 || medicos[0].id !== disponibilidade.medico_id) {
+                return res.status(403).json({
+                    mensagem: "Você não pode ativar a disponibilidade de outro médico."
+                });
+            }
+        } else if (req.usuario.tipo !== "admin") {
+            return res.status(403).json({ mensagem: "Você não tem permissão para realizar esta ação." });
+        }
+
+        if (disponibilidade.ativo) {
+            return res.status(400).json({ mensagem: "Esta disponibilidade já está ativa." });
+        }
+
+        // Não reativar se houver sobreposição com outra disponibilidade ativa
+        const [conflitos] = await db.query(
+            `SELECT id
+             FROM disponibilidades_medicos
+             WHERE medico_id = ?
+               AND dia_semana = ?
+               AND ativo = TRUE
+               AND id <> ?
+               AND hora_inicio < ?
+               AND hora_fim > ?`,
+            [
+                disponibilidade.medico_id,
+                disponibilidade.dia_semana,
+                disponibilidade.id,
+                disponibilidade.hora_fim,
+                disponibilidade.hora_inicio
+            ]
+        );
+
+        if (conflitos.length > 0) {
+            return res.status(409).json({
+                mensagem: "Não é possível ativar: o período se sobrepõe a outra disponibilidade ativa do médico."
+            });
+        }
+
+        await db.query(
+            `UPDATE disponibilidades_medicos SET ativo = TRUE WHERE id = ?`,
+            [disponibilidadeId]
+        );
+
+        return res.status(200).json({ mensagem: "Disponibilidade médica ativada com sucesso." });
+
+    } catch (error) {
+        console.error("Erro ao ativar disponibilidade:", error);
+
+        return res.status(500).json({
+            mensagem: "Erro interno ao ativar a disponibilidade médica."
+        });
+    }
+});
+
 
 router.patch("/:id/desativar", autenticarToken, async (req, res) => {
     try {
