@@ -1,0 +1,173 @@
+
+import express from "express";
+import db from "../database.js";
+import { autenticarToken } from "../middlewares/autenticacao.js";
+
+const router = express.Router();
+
+router.post("/", autenticarToken, async (req, res) => {
+    try {
+        const {
+            id_medico,
+            data_hora_inicio,
+            data_hora_fim,
+            motivo
+        } = req.body;
+
+        const usuario = req.usuario;
+
+        if (!usuario) {
+            return res.status(401).json({
+                erro: "Usuário não autenticado."
+            });
+        }
+
+        if (!data_hora_inicio || !data_hora_fim || !motivo?.trim()) {
+            return res.status(400).json({
+                erro: "Informe a data inicial, data final e o motivo do bloqueio."
+            });
+        }
+
+        const formatoData = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}(:\d{2})?$/;
+
+        if (
+            !formatoData.test(data_hora_inicio) ||
+            !formatoData.test(data_hora_fim)
+        ) {
+            return res.status(400).json({
+                erro: "Formato de data inválido. Utilize YYYY-MM-DD HH:mm:ss."
+            });
+        }
+
+        const inicio = new Date(data_hora_inicio.replace(" ", "T"));
+        const fim = new Date(data_hora_fim.replace(" ", "T"));
+
+        if (
+            Number.isNaN(inicio.getTime()) ||
+            Number.isNaN(fim.getTime()) ||
+            inicio >= fim
+        ) {
+            return res.status(400).json({
+                erro: "O período informado é inválido. A data inicial deve ser anterior à final."
+            });
+        }
+
+        // 5. Identificar o médico responsável
+        let medicoId;
+
+        if (usuario.tipo === "admin") {
+            if (!Number.isInteger(Number(id_medico)) || Number(id_medico) <= 0) {
+                return res.status(400).json({
+                    erro: "Informe um ID de médico válido."
+                });
+            }
+
+            medicoId = Number(id_medico);
+
+        } else if (usuario.tipo === "medico") {
+
+            const sqlProprioMedico = `
+                SELECT id
+                FROM medicos
+                WHERE usuario_id = ?
+            `;
+
+            const [medicoLogado] = await db.query(
+                sqlProprioMedico,
+                [usuario.id]
+            );
+
+            if (medicoLogado.length === 0) {
+                return res.status(404).json({
+                    erro: "Cadastro médico não encontrado."
+                });
+            }
+
+            medicoId = medicoLogado[0].id;
+
+        } else {
+            return res.status(403).json({
+                erro: "Você não tem permissão para cadastrar bloqueios de agenda."
+            });
+        }
+
+        // 6. Verificar se o médico existe e está ativo
+        const sqlMedico = `
+            SELECT m.id
+            FROM medicos m
+            INNER JOIN usuarios u ON u.id = m.usuario_id
+            WHERE m.id = ?
+            AND u.ativo = TRUE
+        `;
+
+        const [medicos] = await db.query(sqlMedico, [medicoId]);
+
+        if (medicos.length === 0) {
+            return res.status(404).json({
+                erro: "Médico não encontrado ou inativo."
+            });
+        }
+
+        // 7. Verificar se já existe outro bloqueio no período
+        const sqlConflito = `
+            SELECT id
+            FROM bloqueios_agenda
+            WHERE medico_id = ?
+            AND ativo = TRUE
+            AND data_hora_inicio < ?
+            AND data_hora_fim > ?
+        `;
+
+        const [conflitos] = await db.query(sqlConflito, [
+            medicoId,
+            data_hora_fim,
+            data_hora_inicio
+        ]);
+
+        if (conflitos.length > 0) {
+            return res.status(409).json({
+                erro: "Já existe um bloqueio ativo nesse período."
+            });
+        }
+
+        // 8. Cadastrar bloqueio
+        const sql = `
+            INSERT INTO bloqueios_agenda (
+                medico_id,
+                data_hora_inicio,
+                data_hora_fim,
+                motivo,
+                criado_por
+            )
+            VALUES (?, ?, ?, ?, ?)
+        `;
+
+        const [resultado] = await db.query(sql, [
+            medicoId,
+            data_hora_inicio,
+            data_hora_fim,
+            motivo.trim(),
+            usuario.id
+        ]);
+
+        return res.status(201).json({
+            mensagem: "Bloqueio de agenda criado com sucesso!",
+            id_bloqueio: resultado.insertId,
+            medico_id: medicoId,
+            data_hora_inicio,
+            data_hora_fim,
+            motivo: motivo.trim(),
+            criado_por: usuario.id
+        });
+
+    } catch (error) {
+        console.error("Erro ao cadastrar bloqueio:", error);
+
+        return res.status(500).json({
+            erro: "Erro interno ao cadastrar bloqueio de agenda."
+        });
+    }
+});
+
+
+export default router;
