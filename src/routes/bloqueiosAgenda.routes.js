@@ -361,4 +361,132 @@ router.put("/:id", autenticarToken, async (req, res) => {
 
 
 
+router.patch("/:id/status", autenticarToken, async (req, res) => {
+    try {
+        const { id } = req.params;
+        const { ativo } = req.body;
+        const usuario = req.usuario;
+
+        // 1. Validar ID
+        if (!Number.isInteger(Number(id)) || Number(id) <= 0) {
+            return res.status(400).json({
+                erro: "Informe um ID de bloqueio válido."
+            });
+        }
+
+        // 2. Validar status recebido
+        if (typeof ativo !== "boolean") {
+            return res.status(400).json({
+                erro: "Informe um status válido (true ou false)."
+            });
+        }
+
+        // 3. Identificar o médico responsável
+        let medicoId;
+
+        if (usuario.tipo === "admin") {
+
+            // Administrador pode gerenciar qualquer bloqueio
+            const sqlBloqueio = `
+                SELECT medico_id
+                FROM bloqueios_agenda
+                WHERE id = ?
+            `;
+
+            const [bloqueios] = await db.query(sqlBloqueio, [id]);
+
+            if (bloqueios.length === 0) {
+                return res.status(404).json({
+                    erro: "Bloqueio de agenda não encontrado."
+                });
+            }
+
+            medicoId = bloqueios[0].medico_id;
+
+        } else if (usuario.tipo === "medico") {
+
+            // Médico só pode gerenciar seus próprios bloqueios
+            const sqlProprioMedico = `
+                SELECT id
+                FROM medicos
+                WHERE usuario_id = ?
+            `;
+
+            const [medicoLogado] = await db.query(
+                sqlProprioMedico,
+                [usuario.id]
+            );
+
+            if (medicoLogado.length === 0) {
+                return res.status(404).json({
+                    erro: "Cadastro médico não encontrado."
+                });
+            }
+
+            medicoId = medicoLogado[0].id;
+
+        } else {
+            return res.status(403).json({
+                erro: "Você não tem permissão para alterar o status deste bloqueio."
+            });
+        }
+
+        // 4. Verificar se o bloqueio pertence ao médico
+        const sqlExistente = `
+            SELECT id, ativo
+            FROM bloqueios_agenda
+            WHERE id = ?
+            AND medico_id = ?
+        `;
+
+        const [bloqueio] = await db.query(
+            sqlExistente,
+            [id, medicoId]
+        );
+
+        if (bloqueio.length === 0) {
+            return res.status(404).json({
+                erro: "Bloqueio de agenda não encontrado ou sem permissão."
+            });
+        }
+
+        // 5. Verificar se o status já é o desejado
+        if (Boolean(bloqueio[0].ativo) === ativo) {
+            return res.status(400).json({
+                erro: ativo
+                    ? "Este bloqueio já está ativo."
+                    : "Este bloqueio já está inativo."
+            });
+        }
+
+        // 6. Atualizar status
+        const sql = `
+            UPDATE bloqueios_agenda
+            SET ativo = ?
+            WHERE id = ?
+            AND medico_id = ?
+        `;
+
+        await db.query(sql, [ativo, id, medicoId]);
+
+        return res.status(200).json({
+            mensagem: ativo
+                ? "Bloqueio de agenda ativado com sucesso!"
+                : "Bloqueio de agenda desativado com sucesso!",
+            id_bloqueio: Number(id),
+            medico_id: medicoId,
+            ativo
+        });
+
+    } catch (error) {
+        console.error("Erro ao alterar status do bloqueio:", error);
+
+        return res.status(500).json({
+            erro: "Erro interno ao alterar status do bloqueio."
+        });
+    }
+});
+
+
+
 export default router;

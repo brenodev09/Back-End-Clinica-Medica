@@ -679,4 +679,7 @@ router.patch("/:id/desativar", autenticarToken, async (req, res) => {
 });
 
 
+
+
+
 export default router;
