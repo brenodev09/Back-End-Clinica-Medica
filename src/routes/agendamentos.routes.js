@@ -661,4 +661,142 @@ router.patch("/:id/cancelar", autenticarToken, async (req, res) => {
 });
 
 
+/* ---------- ATUALIZAR STATUS DO AGENDAMENTO ---------- */
+router.patch("/:id/status", autenticarToken, async (req, res) => {
+    try {
+        const agendamentoId = Number(req.params.id);
+        const { status } = req.body;
+
+        // 1. Validar ID do agendamento
+        if (!Number.isInteger(agendamentoId) || agendamentoId <= 0) {
+            return res.status(400).json({
+                erro: "ID do agendamento inválido."
+            });
+        }
+
+        // 2. Verificar autenticação
+        const usuario = req.usuario;
+
+        if (!usuario) {
+            return res.status(401).json({
+                erro: "Usuário não autenticado."
+            });
+        }
+
+        // 3. Validar o novo status
+        const statusPermitidos = ["concluido", "faltou"];
+
+        if (!statusPermitidos.includes(status)) {
+            return res.status(400).json({
+                erro: "O status deve ser 'concluido' ou 'faltou'."
+            });
+        }
+
+        // 4. Buscar o agendamento
+        const [agendamentos] = await db.query(
+            `SELECT
+                id,
+                status,
+                paciente_id,
+                medico_id,
+                data_hora_inicio,
+                data_hora_fim
+             FROM agendamentos
+             WHERE id = ?`,
+            [agendamentoId]
+        );
+
+        if (agendamentos.length === 0) {
+            return res.status(404).json({
+                erro: "Agendamento não encontrado."
+            });
+        }
+
+        const agendamento = agendamentos[0];
+
+        // 5. Verificar permissões
+        if (usuario.tipo === "medico") {
+
+            const [medicos] = await db.query(
+                `SELECT id
+                 FROM medicos
+                 WHERE usuario_id = ?`,
+                [usuario.id]
+            );
+
+            if (
+                medicos.length === 0 ||
+                Number(medicos[0].id) !== Number(agendamento.medico_id)
+            ) {
+                return res.status(403).json({
+                    erro: "Você só pode alterar o status dos agendamentos da sua agenda."
+                });
+            }
+
+        } else if (usuario.tipo !== "admin") {
+            return res.status(403).json({
+                erro: "Você não tem permissão para alterar o status dos agendamentos."
+            });
+        }
+
+        // 6. Verificar o status atual
+        if (agendamento.status !== "agendado") {
+            return res.status(409).json({
+                erro: "Somente agendamentos com status 'agendado' podem ser atualizados."
+            });
+        }
+
+        // 7. Verificar se a consulta já terminou
+        // NOW() utiliza o fuso horário da sessão MySQL.
+        const [verificacaoHorario] = await db.query(
+            `SELECT id
+             FROM agendamentos
+             WHERE id = ?
+             AND data_hora_fim <= NOW()`,
+            [agendamentoId]
+        );
+
+        if (verificacaoHorario.length === 0) {
+            return res.status(400).json({
+                erro: "A consulta ainda não terminou. Não é possível atualizar seu status."
+            });
+        }
+
+        // 8. Atualizar o status
+        const [resultado] = await db.query(
+            `UPDATE agendamentos
+             SET status = ?,
+                 atualizado_em = NOW()
+             WHERE id = ?
+             AND status = 'agendado'
+             AND data_hora_fim <= NOW()`,
+            [status, agendamentoId]
+        );
+
+        // 9. Verificar se o UPDATE foi realizado
+        if (resultado.affectedRows === 0) {
+            return res.status(409).json({
+                erro: "O agendamento não está mais disponível para atualização."
+            });
+        }
+
+        return res.status(200).json({
+            mensagem: "Status do agendamento atualizado com sucesso.",
+            agendamento: {
+                id: agendamentoId,
+                status
+            }
+        });
+
+    } catch (error) {
+        console.error("Erro ao atualizar o status do agendamento:", error);
+
+        return res.status(500).json({
+            erro: "Erro interno ao atualizar o status do agendamento."
+        });
+    }
+});
+
+
+
 export default router;
