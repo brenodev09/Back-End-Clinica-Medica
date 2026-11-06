@@ -44,6 +44,268 @@ router.get("/", autenticarToken, apenasAdmin, async (req, res) => {
 })
 
 
+
+/* ---------- GERAR HORÁRIOS DISPONÍVEIS ---------- */
+router.get("/:id/horarios", autenticarToken, async (req, res) => {
+    try {
+        const medicoId = Number(req.params.id);
+        const { data } = req.query;
+
+        // 1. Validar o ID do médico
+        if (!Number.isInteger(medicoId) || medicoId <= 0) {
+            return res.status(400).json({
+                erro: "ID do médico inválido."
+            });
+        }
+
+        // 2. Validar a data recebida
+        if (typeof data !== "string" ||
+            !/^\d{4}-\d{2}-\d{2}$/.test(data)) {
+            return res.status(400).json({
+                erro: "Informe uma data válida no formato YYYY-MM-DD."
+            });
+        }
+
+        const [ano, mes, dia] = data.split("-").map(Number);
+
+        // Usamos UTC para calcular as datas sem deslocar
+        // os horários locais armazenados no MySQL.
+        const dataSelecionada = new Date(
+            Date.UTC(ano, mes - 1, dia)
+        );
+
+        if (
+            dataSelecionada.getUTCFullYear() !== ano ||
+            dataSelecionada.getUTCMonth() !== mes - 1 ||
+            dataSelecionada.getUTCDate() !== dia
+        ) {
+            return res.status(400).json({
+                erro: "A data informada não existe."
+            });
+        }
+
+        // 3. Verificar se o médico existe e está ativo
+        const [medicos] = await db.query(
+            `SELECT m.id, u.nome
+             FROM medicos m
+             INNER JOIN usuarios u ON u.id = m.usuario_id
+             WHERE m.id = ?
+             AND u.ativo = TRUE`,
+            [medicoId]
+        );
+
+        if (medicos.length === 0) {
+            return res.status(404).json({
+                erro: "Médico não encontrado ou inativo."
+            });
+        }
+
+        // 4. Descobrir o dia da semana
+        // 0 = domingo, 1 = segunda, ..., 6 = sábado
+        const diaSemana = dataSelecionada.getUTCDay();
+
+        // 5. Buscar disponibilidades ativas do médico
+        const [disponibilidades] = await db.query(
+            `SELECT
+                hora_inicio,
+                hora_fim,
+                duracao_consulta_minutos,
+                intervalo_minutos
+             FROM disponibilidades_medicos
+             WHERE medico_id = ?
+             AND dia_semana = ?
+             AND ativo = TRUE
+             ORDER BY hora_inicio ASC`,
+            [medicoId, diaSemana]
+        );
+
+        if (disponibilidades.length === 0) {
+            return res.status(200).json({
+                medico_id: medicoId,
+                nome_medico: medicos[0].nome,
+                data,
+                horarios_disponiveis: []
+            });
+        }
+
+        // 6. Buscar bloqueios ativos que atingem a data
+        const inicioDia = `${data} 00:00:00`;
+
+        const proximoDia = new Date(
+            Date.UTC(ano, mes - 1, dia + 1)
+        ).toISOString().slice(0, 10);
+
+        const fimDia = `${proximoDia} 00:00:00`;
+
+        const [bloqueios] = await db.query(
+            `SELECT
+                DATE_FORMAT(data_hora_inicio, '%Y-%m-%d %H:%i:%s') AS inicio,
+                DATE_FORMAT(data_hora_fim, '%Y-%m-%d %H:%i:%s') AS fim
+             FROM bloqueios_agenda
+             WHERE medico_id = ?
+             AND ativo = TRUE
+             AND data_hora_inicio < ?
+             AND data_hora_fim > ?`,
+            [medicoId, fimDia, inicioDia]
+        );
+
+        // 7. Buscar consultas já agendadas
+        const [agendamentos] = await db.query(
+            `SELECT
+                DATE_FORMAT(data_hora_inicio, '%Y-%m-%d %H:%i:%s') AS inicio,
+                DATE_FORMAT(data_hora_fim, '%Y-%m-%d %H:%i:%s') AS fim
+             FROM agendamentos
+             WHERE medico_id = ?
+             AND status = 'agendado'
+             AND data_hora_inicio < ?
+             AND data_hora_fim > ?`,
+            [medicoId, fimDia, inicioDia]
+        );
+
+        // 8. Funções auxiliares para trabalhar com horários
+        const horaParaMinutos = (hora) => {
+            const [h, m, s = 0] = hora.split(":").map(Number);
+            return h * 60 + m + s / 60;
+        };
+
+        const minutosParaHora = (minutos) => {
+            const totalSegundos = Math.round(minutos * 60);
+            const h = Math.floor(totalSegundos / 3600);
+            const m = Math.floor((totalSegundos % 3600) / 60);
+            const s = totalSegundos % 60;
+
+            return [h, m, s]
+                .map(valor => String(valor).padStart(2, "0"))
+                .join(":");
+        };
+
+        // Comparação dos períodos no formato YYYY-MM-DD HH:mm:ss
+        const existeConflito = (inicio, fim, periodos) => {
+            return periodos.some(periodo =>
+                periodo.inicio < fim &&
+                periodo.fim > inicio
+            );
+        };
+
+        // 9. Obter a data e hora atual do servidor
+        // O servidor deve utilizar o fuso horário da clínica.
+        const agora = new Date();
+
+        const dataAtual = [
+            agora.getFullYear(),
+            String(agora.getMonth() + 1).padStart(2, "0"),
+            String(agora.getDate()).padStart(2, "0")
+        ].join("-");
+
+        const horaAtual = [
+            agora.getHours(),
+            agora.getMinutes(),
+            agora.getSeconds()
+        ].map(valor => String(valor).padStart(2, "0")).join(":");
+
+        const momentoAtual = `${dataAtual} ${horaAtual}`;
+
+        // 10. Gerar os horários dinamicamente
+        const horariosDisponiveis = [];
+
+        for (const disponibilidade of disponibilidades) {
+
+            const inicio = horaParaMinutos(
+                disponibilidade.hora_inicio
+            );
+
+            const fim = horaParaMinutos(
+                disponibilidade.hora_fim
+            );
+
+            const duracao = Number(
+                disponibilidade.duracao_consulta_minutos
+            );
+
+            const intervalo = Number(
+                disponibilidade.intervalo_minutos
+            );
+
+            // Proteção contra configurações inválidas
+            if (
+                !Number.isInteger(duracao) ||
+                duracao <= 0 ||
+                !Number.isInteger(intervalo) ||
+                intervalo < 0
+            ) {
+                continue;
+            }
+
+            let horarioAtual = inicio;
+
+            while (horarioAtual + duracao <= fim) {
+
+                const inicioConsulta =
+                    `${data} ${minutosParaHora(horarioAtual)}`;
+
+                const fimConsulta =
+                    `${data} ${minutosParaHora(horarioAtual + duracao)}`;
+
+                // Verificar se o horário já passou
+                const horarioPassado =
+                    inicioConsulta <= momentoAtual;
+
+                // Verificar bloqueios
+                const bloqueado = existeConflito(
+                    inicioConsulta,
+                    fimConsulta,
+                    bloqueios
+                );
+
+                // Verificar consultas existentes
+                const ocupado = existeConflito(
+                    inicioConsulta,
+                    fimConsulta,
+                    agendamentos
+                );
+
+                // Adicionar apenas horários disponíveis
+                if (!horarioPassado && !bloqueado && !ocupado) {
+                    horariosDisponiveis.push({
+                        inicio: inicioConsulta,
+                        fim: fimConsulta
+                    });
+                }
+
+                // Avançar para o próximo horário
+                horarioAtual += duracao + intervalo;
+            }
+        }
+
+        // 11. Ordenar e remover possíveis duplicidades
+        horariosDisponiveis.sort((a, b) =>
+            a.inicio.localeCompare(b.inicio)
+        );
+
+        const horariosUnicos = horariosDisponiveis.filter(
+            (horario, indice, lista) =>
+                indice === 0 ||
+                horario.inicio !== lista[indice - 1].inicio
+        );
+
+        // 12. Retornar os horários disponíveis
+        return res.status(200).json({
+            medico_id: medicoId,
+            nome_medico: medicos[0].nome,
+            data,
+            horarios_disponiveis: horariosUnicos
+        });
+
+    } catch (error) {
+        console.error("Erro ao gerar horários disponíveis:", error);
+
+        return res.status(500).json({
+            erro: "Erro interno ao gerar horários disponíveis."
+        });
+    }
+});
+
+
 router.get("/:id", autenticarToken, apenasAdmin, async (req, res) => {
     try {
         const { id } = req.params
@@ -67,6 +329,8 @@ router.get("/:id", autenticarToken, apenasAdmin, async (req, res) => {
         })
     }
 })
+
+
 
 
 
