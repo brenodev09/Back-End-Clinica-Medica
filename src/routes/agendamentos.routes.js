@@ -532,4 +532,133 @@ router.post("/", autenticarToken, async (req, res) => {
 
 
 
+router.patch("/:id/cancelar", autenticarToken, async (req, res) => {
+    try {
+        const agendamentoId = Number(req.params.id);
+
+        // 1. Validar ID
+        if (!Number.isInteger(agendamentoId) || agendamentoId <= 0) {
+            return res.status(400).json({
+                erro: "ID do agendamento inválido."
+            });
+        }
+
+        // 2. Verificar autenticação
+        const usuario = req.usuario;
+
+        if (!usuario) {
+            return res.status(401).json({
+                erro: "Usuário não autenticado."
+            });
+        }
+
+        // 3. Buscar o agendamento
+        const [agendamentos] = await db.query(
+            `SELECT
+                id,
+                status,
+                DATE_FORMAT(data_hora_inicio, '%Y-%m-%d %H:%i:%s') AS data_hora_inicio,
+                paciente_id,
+                medico_id
+             FROM agendamentos
+             WHERE id = ?`,
+            [agendamentoId]
+        );
+
+        if (agendamentos.length === 0) {
+            return res.status(404).json({
+                erro: "Agendamento não encontrado."
+            });
+        }
+
+        const agendamento = agendamentos[0];
+
+        // 4. Verificar permissões
+        if (usuario.tipo === "paciente") {
+
+            if (Number(usuario.id) !== Number(agendamento.paciente_id)) {
+                return res.status(403).json({
+                    erro: "Você só pode cancelar seus próprios agendamentos."
+                });
+            }
+
+        } else if (usuario.tipo === "medico") {
+
+            const [medicos] = await db.query(
+                `SELECT id
+                 FROM medicos
+                 WHERE usuario_id = ?`,
+                [usuario.id]
+            );
+
+            if (
+                medicos.length === 0 ||
+                Number(medicos[0].id) !== Number(agendamento.medico_id)
+            ) {
+                return res.status(403).json({
+                    erro: "Você só pode cancelar agendamentos da sua agenda."
+                });
+            }
+
+        } else if (usuario.tipo !== "admin") {
+
+            return res.status(403).json({
+                erro: "Você não tem permissão para cancelar agendamentos."
+            });
+        }
+
+        // 5. Verificar o status atual
+        if (agendamento.status !== "agendado") {
+            return res.status(409).json({
+                erro: "Somente agendamentos com status 'agendado' podem ser cancelados."
+            });
+        }
+
+        // 6. Verificar se a consulta já começou
+        // NOW() usa o relógio/fuso configurado no MySQL.
+        const [verificacaoHorario] = await db.query(
+            `SELECT id
+             FROM agendamentos
+             WHERE id = ?
+             AND data_hora_inicio <= NOW()`,
+            [agendamentoId]
+        );
+
+        if (verificacaoHorario.length > 0) {
+            return res.status(400).json({
+                erro: "Não é possível cancelar uma consulta que já começou."
+            });
+        }
+
+        // 7. Cancelar o agendamento
+        const [resultado] = await db.query(
+            `UPDATE agendamentos
+             SET status = 'cancelado',
+                 atualizado_em = NOW()
+             WHERE id = ?
+             AND status = 'agendado'
+             AND data_hora_inicio > NOW()`,
+            [agendamentoId]
+        );
+
+        if (resultado.affectedRows === 0) {
+            return res.status(409).json({
+                erro: "O agendamento não está mais disponível para cancelamento."
+            });
+        }
+
+        return res.status(200).json({
+            mensagem: "Agendamento cancelado com sucesso."
+        });
+
+    } catch (error) {
+        console.error("Erro ao cancelar agendamento:", error);
+
+        return res.status(500).json({
+            erro: "Erro interno ao cancelar o agendamento."
+        });
+    }
+});
+
+
 export default router;
