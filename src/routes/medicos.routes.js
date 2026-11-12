@@ -28,6 +28,151 @@ const SELECT_MEDICO = `
 `
 
 
+/* ---------- HORÁRIOS LIVRES DE UM MÉDICO EM UMA DATA ---------- */
+// data no formato YYYY-MM-DD; devolve [{ inicio, fim }]
+const gerarHorariosDoDia = async (medicoId, data) => {
+    const [ano, mes, dia] = data.split("-").map(Number)
+
+    const dataSelecionada = new Date(Date.UTC(ano, mes - 1, dia))
+    const diaSemana = dataSelecionada.getUTCDay()
+
+    const [disponibilidades] = await db.query(
+        `SELECT hora_inicio, hora_fim, duracao_consulta_minutos, intervalo_minutos
+         FROM disponibilidades_medicos
+         WHERE medico_id = ? AND dia_semana = ? AND ativo = TRUE
+         ORDER BY hora_inicio ASC`,
+        [medicoId, diaSemana]
+    )
+
+    // sem expediente nesse dia: não precisa consultar o resto
+    if (disponibilidades.length === 0) return []
+
+    const inicioDia = `${data} 00:00:00`
+    const proximoDia = new Date(Date.UTC(ano, mes - 1, dia + 1)).toISOString().slice(0, 10)
+    const fimDia = `${proximoDia} 00:00:00`
+
+    const [bloqueios] = await db.query(
+        `SELECT
+            DATE_FORMAT(data_hora_inicio, '%Y-%m-%d %H:%i:%s') AS inicio,
+            DATE_FORMAT(data_hora_fim, '%Y-%m-%d %H:%i:%s') AS fim
+         FROM bloqueios_agenda
+         WHERE medico_id = ? AND ativo = TRUE
+         AND data_hora_inicio < ? AND data_hora_fim > ?`,
+        [medicoId, fimDia, inicioDia]
+    )
+
+    const [agendamentos] = await db.query(
+        `SELECT
+            DATE_FORMAT(data_hora_inicio, '%Y-%m-%d %H:%i:%s') AS inicio,
+            DATE_FORMAT(data_hora_fim, '%Y-%m-%d %H:%i:%s') AS fim
+         FROM agendamentos
+         WHERE medico_id = ? AND status = 'agendado'
+         AND data_hora_inicio < ? AND data_hora_fim > ?`,
+        [medicoId, fimDia, inicioDia]
+    )
+
+    const horaParaMinutos = (hora) => {
+        const [h, m, s = 0] = hora.split(":").map(Number)
+        return h * 60 + m + s / 60
+    }
+
+    const minutosParaHora = (minutos) => {
+        const totalSegundos = Math.round(minutos * 60)
+        const h = Math.floor(totalSegundos / 3600)
+        const m = Math.floor((totalSegundos % 3600) / 60)
+        const s = totalSegundos % 60
+
+        return [h, m, s].map(v => String(v).padStart(2, "0")).join(":")
+    }
+
+    // comparação dos períodos no formato YYYY-MM-DD HH:mm:ss
+    const existeConflito = (inicio, fim, periodos) =>
+        periodos.some(p => p.inicio < fim && p.fim > inicio)
+
+    // o servidor deve utilizar o fuso horário da clínica
+    const agora = new Date()
+
+    const momentoAtual = [
+        [
+            agora.getFullYear(),
+            String(agora.getMonth() + 1).padStart(2, "0"),
+            String(agora.getDate()).padStart(2, "0")
+        ].join("-"),
+        [agora.getHours(), agora.getMinutes(), agora.getSeconds()]
+            .map(v => String(v).padStart(2, "0"))
+            .join(":")
+    ].join(" ")
+
+    const horarios = []
+
+    for (const disp of disponibilidades) {
+        const inicio = horaParaMinutos(disp.hora_inicio)
+        const fim = horaParaMinutos(disp.hora_fim)
+        const duracao = Number(disp.duracao_consulta_minutos)
+        const intervalo = Number(disp.intervalo_minutos)
+
+        // proteção contra configurações inválidas
+        if (
+            !Number.isInteger(duracao) ||
+            duracao <= 0 ||
+            !Number.isInteger(intervalo) ||
+            intervalo < 0
+        ) {
+            continue
+        }
+
+        let atual = inicio
+
+        while (atual + duracao <= fim) {
+            const inicioConsulta = `${data} ${minutosParaHora(atual)}`
+            const fimConsulta = `${data} ${minutosParaHora(atual + duracao)}`
+
+            const passado = inicioConsulta <= momentoAtual
+            const bloqueado = existeConflito(inicioConsulta, fimConsulta, bloqueios)
+            const ocupado = existeConflito(inicioConsulta, fimConsulta, agendamentos)
+
+            if (!passado && !bloqueado && !ocupado) {
+                horarios.push({ inicio: inicioConsulta, fim: fimConsulta })
+            }
+
+            atual += duracao + intervalo
+        }
+    }
+
+    horarios.sort((a, b) => a.inicio.localeCompare(b.inicio))
+
+    // remove duplicidades
+    return horarios.filter(
+        (h, i, lista) => i === 0 || h.inicio !== lista[i - 1].inicio
+    )
+}
+
+// procura o primeiro horário livre nos próximos dias (hoje incluído)
+const DIAS_BUSCA_HORARIO = 14
+
+const buscarProximoHorario = async (medicoId) => {
+    const hoje = new Date()
+
+    for (let i = 0; i < DIAS_BUSCA_HORARIO; i++) {
+        const d = new Date(hoje.getFullYear(), hoje.getMonth(), hoje.getDate() + i)
+
+        const data = [
+            d.getFullYear(),
+            String(d.getMonth() + 1).padStart(2, "0"),
+            String(d.getDate()).padStart(2, "0")
+        ].join("-")
+
+        const horarios = await gerarHorariosDoDia(medicoId, data)
+
+        if (horarios.length > 0) {
+            return { inicio: horarios[0].inicio, diasAte: i }
+        }
+    }
+
+    return null
+}
+
+
 router.get("/", autenticarToken, apenasAdmin, async (req, res) => {
     try {
         const sql = `${SELECT_MEDICO} order by m.id desc`
@@ -43,6 +188,58 @@ router.get("/", autenticarToken, apenasAdmin, async (req, res) => {
     }
 })
 
+
+/* ---------- LISTAR MÉDICOS DE UMA ESPECIALIDADE (paciente) ---------- */
+// só médicos ativos; não expõe cpf, e-mail nem telefone
+router.get("/especialidade/:especialidadeId", autenticarToken, async (req, res) => {
+    try {
+        const especialidadeId = Number(req.params.especialidadeId)
+
+        if (!Number.isInteger(especialidadeId) || especialidadeId <= 0) {
+            return res.status(400).json({ erro: "Especialidade inválida" })
+        }
+
+        const [medicos] = await db.query(
+            `SELECT
+                m.id,
+                u.nome,
+                u.foto_perfil AS foto,
+                m.crm,
+                m.uf_crm,
+                m.especialidade_id,
+                e.nome AS especialidade
+             FROM medicos m
+             INNER JOIN usuarios u ON u.id = m.usuario_id
+             INNER JOIN especialidades e ON e.id = m.especialidade_id
+             WHERE m.especialidade_id = ?
+             AND u.ativo = TRUE
+             AND e.ativo = TRUE
+             ORDER BY u.nome ASC`,
+            [especialidadeId]
+        )
+
+        const resposta = await Promise.all(
+            medicos.map(async (medico) => {
+                const proximo = await buscarProximoHorario(medico.id)
+
+                return {
+                    ...medico,
+                    proximo_horario: proximo ? proximo.inicio : null,
+                    dias_ate_consulta: proximo ? proximo.diasAte : null
+                }
+            })
+        )
+
+        return res.json(resposta)
+
+    } catch (error) {
+        console.error("Erro ao listar médicos da especialidade:", error)
+
+        return res.status(500).json({
+            erro: "Erro ao listar os médicos desta especialidade"
+        })
+    }
+})
 
 
 /* ---------- GERAR HORÁRIOS DISPONÍVEIS ---------- */
@@ -100,200 +297,14 @@ router.get("/:id/horarios", autenticarToken, async (req, res) => {
             });
         }
 
-        // 4. Descobrir o dia da semana
-        // 0 = domingo, 1 = segunda, ..., 6 = sábado
-        const diaSemana = dataSelecionada.getUTCDay();
+        // 4. Gerar os horários livres do dia
+        const horarios = await gerarHorariosDoDia(medicoId, data);
 
-        // 5. Buscar disponibilidades ativas do médico
-        const [disponibilidades] = await db.query(
-            `SELECT
-                hora_inicio,
-                hora_fim,
-                duracao_consulta_minutos,
-                intervalo_minutos
-             FROM disponibilidades_medicos
-             WHERE medico_id = ?
-             AND dia_semana = ?
-             AND ativo = TRUE
-             ORDER BY hora_inicio ASC`,
-            [medicoId, diaSemana]
-        );
-
-        if (disponibilidades.length === 0) {
-            return res.status(200).json({
-                medico_id: medicoId,
-                nome_medico: medicos[0].nome,
-                data,
-                horarios_disponiveis: []
-            });
-        }
-
-        // 6. Buscar bloqueios ativos que atingem a data
-        const inicioDia = `${data} 00:00:00`;
-
-        const proximoDia = new Date(
-            Date.UTC(ano, mes - 1, dia + 1)
-        ).toISOString().slice(0, 10);
-
-        const fimDia = `${proximoDia} 00:00:00`;
-
-        const [bloqueios] = await db.query(
-            `SELECT
-                DATE_FORMAT(data_hora_inicio, '%Y-%m-%d %H:%i:%s') AS inicio,
-                DATE_FORMAT(data_hora_fim, '%Y-%m-%d %H:%i:%s') AS fim
-             FROM bloqueios_agenda
-             WHERE medico_id = ?
-             AND ativo = TRUE
-             AND data_hora_inicio < ?
-             AND data_hora_fim > ?`,
-            [medicoId, fimDia, inicioDia]
-        );
-
-        // 7. Buscar consultas já agendadas
-        const [agendamentos] = await db.query(
-            `SELECT
-                DATE_FORMAT(data_hora_inicio, '%Y-%m-%d %H:%i:%s') AS inicio,
-                DATE_FORMAT(data_hora_fim, '%Y-%m-%d %H:%i:%s') AS fim
-             FROM agendamentos
-             WHERE medico_id = ?
-             AND status = 'agendado'
-             AND data_hora_inicio < ?
-             AND data_hora_fim > ?`,
-            [medicoId, fimDia, inicioDia]
-        );
-
-        // 8. Funções auxiliares para trabalhar com horários
-        const horaParaMinutos = (hora) => {
-            const [h, m, s = 0] = hora.split(":").map(Number);
-            return h * 60 + m + s / 60;
-        };
-
-        const minutosParaHora = (minutos) => {
-            const totalSegundos = Math.round(minutos * 60);
-            const h = Math.floor(totalSegundos / 3600);
-            const m = Math.floor((totalSegundos % 3600) / 60);
-            const s = totalSegundos % 60;
-
-            return [h, m, s]
-                .map(valor => String(valor).padStart(2, "0"))
-                .join(":");
-        };
-
-        // Comparação dos períodos no formato YYYY-MM-DD HH:mm:ss
-        const existeConflito = (inicio, fim, periodos) => {
-            return periodos.some(periodo =>
-                periodo.inicio < fim &&
-                periodo.fim > inicio
-            );
-        };
-
-        // 9. Obter a data e hora atual do servidor
-        // O servidor deve utilizar o fuso horário da clínica.
-        const agora = new Date();
-
-        const dataAtual = [
-            agora.getFullYear(),
-            String(agora.getMonth() + 1).padStart(2, "0"),
-            String(agora.getDate()).padStart(2, "0")
-        ].join("-");
-
-        const horaAtual = [
-            agora.getHours(),
-            agora.getMinutes(),
-            agora.getSeconds()
-        ].map(valor => String(valor).padStart(2, "0")).join(":");
-
-        const momentoAtual = `${dataAtual} ${horaAtual}`;
-
-        // 10. Gerar os horários dinamicamente
-        const horariosDisponiveis = [];
-
-        for (const disponibilidade of disponibilidades) {
-
-            const inicio = horaParaMinutos(
-                disponibilidade.hora_inicio
-            );
-
-            const fim = horaParaMinutos(
-                disponibilidade.hora_fim
-            );
-
-            const duracao = Number(
-                disponibilidade.duracao_consulta_minutos
-            );
-
-            const intervalo = Number(
-                disponibilidade.intervalo_minutos
-            );
-
-            // Proteção contra configurações inválidas
-            if (
-                !Number.isInteger(duracao) ||
-                duracao <= 0 ||
-                !Number.isInteger(intervalo) ||
-                intervalo < 0
-            ) {
-                continue;
-            }
-
-            let horarioAtual = inicio;
-
-            while (horarioAtual + duracao <= fim) {
-
-                const inicioConsulta =
-                    `${data} ${minutosParaHora(horarioAtual)}`;
-
-                const fimConsulta =
-                    `${data} ${minutosParaHora(horarioAtual + duracao)}`;
-
-                // Verificar se o horário já passou
-                const horarioPassado =
-                    inicioConsulta <= momentoAtual;
-
-                // Verificar bloqueios
-                const bloqueado = existeConflito(
-                    inicioConsulta,
-                    fimConsulta,
-                    bloqueios
-                );
-
-                // Verificar consultas existentes
-                const ocupado = existeConflito(
-                    inicioConsulta,
-                    fimConsulta,
-                    agendamentos
-                );
-
-                // Adicionar apenas horários disponíveis
-                if (!horarioPassado && !bloqueado && !ocupado) {
-                    horariosDisponiveis.push({
-                        inicio: inicioConsulta,
-                        fim: fimConsulta
-                    });
-                }
-
-                // Avançar para o próximo horário
-                horarioAtual += duracao + intervalo;
-            }
-        }
-
-        // 11. Ordenar e remover possíveis duplicidades
-        horariosDisponiveis.sort((a, b) =>
-            a.inicio.localeCompare(b.inicio)
-        );
-
-        const horariosUnicos = horariosDisponiveis.filter(
-            (horario, indice, lista) =>
-                indice === 0 ||
-                horario.inicio !== lista[indice - 1].inicio
-        );
-
-        // 12. Retornar os horários disponíveis
         return res.status(200).json({
             medico_id: medicoId,
             nome_medico: medicos[0].nome,
             data,
-            horarios_disponiveis: horariosUnicos
+            horarios_disponiveis: horarios
         });
 
     } catch (error) {
@@ -763,4 +774,4 @@ router.patch("/:id/status", autenticarToken, apenasAdmin, async (req, res) => {
 
 
 
-export default router   
+export default router
