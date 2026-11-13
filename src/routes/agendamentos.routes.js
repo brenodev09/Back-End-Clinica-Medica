@@ -42,7 +42,7 @@ router.get("/", autenticarToken, async (req, res) => {
                 a.data_hora_inicio,
                 a.data_hora_fim,
                 a.status,
-                a.observacoes,
+                a.motivo_consulta,
                 a.criado_em,
                 a.atualizado_em
 
@@ -216,7 +216,7 @@ router.post("/", autenticarToken, async (req, res) => {
             paciente_id,
             medico_id,
             data_hora_inicio,
-            observacoes
+            motivo_consulta
         } = req.body;
 
         // 1. Verificar autenticação e permissões
@@ -247,12 +247,12 @@ router.post("/", autenticarToken, async (req, res) => {
         }
 
         if (
-            observacoes !== undefined &&
-            observacoes !== null &&
-            typeof observacoes !== "string"
+            motivo_consulta !== undefined &&
+            motivo_consulta !== null &&
+            (typeof motivo_consulta !== "string" || motivo_consulta.trim().length > 500)
         ) {
             return res.status(400).json({
-                erro: "As observações devem ser um texto."
+                erro: "O motivo da consulta deve ter até 500 caracteres."
             });
         }
 
@@ -474,7 +474,7 @@ router.post("/", autenticarToken, async (req, res) => {
                 data_hora_inicio,
                 data_hora_fim,
                 status,
-                observacoes
+                motivo_consulta
             )
             VALUES (?, ?, ?, ?, 'agendado', ?)`,
             [
@@ -482,7 +482,7 @@ router.post("/", autenticarToken, async (req, res) => {
                 medicoId,
                 data_hora_inicio,
                 dataHoraFim,
-                observacoes?.trim() || null
+                motivo_consulta?.trim() || null
             ]
         );
 
@@ -498,7 +498,7 @@ router.post("/", autenticarToken, async (req, res) => {
                 data_hora_inicio,
                 data_hora_fim: dataHoraFim,
                 status: "agendado",
-                observacoes: observacoes?.trim() || null
+                motivo_consulta: motivo_consulta?.trim() || null
             }
         });
 
