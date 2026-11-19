@@ -66,21 +66,20 @@ const gerarHorariosDoDia = async (medicoId, data) => {
             DATE_FORMAT(data_hora_inicio, '%Y-%m-%d %H:%i:%s') AS inicio,
             DATE_FORMAT(data_hora_fim, '%Y-%m-%d %H:%i:%s') AS fim
          FROM agendamentos
-         WHERE medico_id = ? AND status = 'agendado'
+         WHERE medico_id = ? AND status <> 'cancelado'
          AND data_hora_inicio < ? AND data_hora_fim > ?`,
         [medicoId, fimDia, inicioDia]
     )
 
-    const horaParaMinutos = (hora) => {
+    const horaParaSegundos = (hora) => {
         const [h, m, s = 0] = hora.split(":").map(Number)
-        return h * 60 + m + s / 60
+        return h * 3600 + m * 60 + s
     }
 
-    const minutosParaHora = (minutos) => {
-        const totalSegundos = Math.round(minutos * 60)
-        const h = Math.floor(totalSegundos / 3600)
-        const m = Math.floor((totalSegundos % 3600) / 60)
-        const s = totalSegundos % 60
+    const segundosParaHora = (segundos) => {
+        const h = Math.floor(segundos / 3600)
+        const m = Math.floor((segundos % 3600) / 60)
+        const s = segundos % 60
 
         return [h, m, s].map(v => String(v).padStart(2, "0")).join(":")
     }
@@ -106,10 +105,10 @@ const gerarHorariosDoDia = async (medicoId, data) => {
     const horarios = []
 
     for (const disp of disponibilidades) {
-        const inicio = horaParaMinutos(disp.hora_inicio)
-        const fim = horaParaMinutos(disp.hora_fim)
-        const duracao = Number(disp.duracao_consulta_minutos)
-        const intervalo = Number(disp.intervalo_minutos)
+        const inicio = horaParaSegundos(disp.hora_inicio)
+        const fim = horaParaSegundos(disp.hora_fim)
+        const duracao = Number(disp.duracao_consulta_minutos) * 60
+        const intervalo = Number(disp.intervalo_minutos) * 60
 
         // proteção contra configurações inválidas
         if (
@@ -124,8 +123,8 @@ const gerarHorariosDoDia = async (medicoId, data) => {
         let atual = inicio
 
         while (atual + duracao <= fim) {
-            const inicioConsulta = `${data} ${minutosParaHora(atual)}`
-            const fimConsulta = `${data} ${minutosParaHora(atual + duracao)}`
+            const inicioConsulta = `${data} ${segundosParaHora(atual)}`
+            const fimConsulta = `${data} ${segundosParaHora(atual + duracao)}`
 
             const passado = inicioConsulta <= momentoAtual
             const bloqueado = existeConflito(inicioConsulta, fimConsulta, bloqueios)
@@ -287,7 +286,9 @@ router.get("/:id/horarios", autenticarToken, async (req, res) => {
              FROM medicos m
              INNER JOIN usuarios u ON u.id = m.usuario_id
              WHERE m.id = ?
-             AND u.ativo = TRUE`,
+             AND m.ativo = TRUE
+             AND u.ativo = TRUE
+             AND u.tipo = 'medico'`,
             [medicoId]
         );
 
