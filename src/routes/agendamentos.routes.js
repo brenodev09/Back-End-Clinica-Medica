@@ -694,14 +694,20 @@ router.patch("/:id/cancelar", autenticarToken, async (req, res) => {
             });
         }
 
-        // 3. Buscar o agendamento
+        const ehPaciente = usuario.tipo === "paciente";
+
+        if (!ehPaciente && usuario.tipo !== "admin") {
+            return res.status(403).json({
+                erro: "Você não tem permissão para cancelar agendamentos."
+            });
+        }
+
+        // 3. Buscar o agendamento e verificar se a consulta já começou
         const [agendamentos] = await db.query(
             `SELECT
-                id,
                 status,
-                DATE_FORMAT(data_hora_inicio, '%Y-%m-%d %H:%i:%s') AS data_hora_inicio,
                 paciente_id,
-                medico_id
+                data_hora_inicio > NOW() AS antes_do_inicio
              FROM agendamentos
              WHERE id = ?`,
             [agendamentoId]
@@ -715,72 +721,43 @@ router.patch("/:id/cancelar", autenticarToken, async (req, res) => {
 
         const agendamento = agendamentos[0];
 
-        // 4. Verificar permissões
-        if (usuario.tipo === "paciente") {
-
-            if (Number(usuario.id) !== Number(agendamento.paciente_id)) {
-                return res.status(403).json({
-                    erro: "Você só pode cancelar seus próprios agendamentos."
-                });
-            }
-
-        } else if (usuario.tipo === "medico") {
-
-            const [medicos] = await db.query(
-                `SELECT id
-                 FROM medicos
-                 WHERE usuario_id = ?`,
-                [usuario.id]
-            );
-
-            if (
-                medicos.length === 0 ||
-                Number(medicos[0].id) !== Number(agendamento.medico_id)
-            ) {
-                return res.status(403).json({
-                    erro: "Você só pode cancelar agendamentos da sua agenda."
-                });
-            }
-
-        } else if (usuario.tipo !== "admin") {
-
+        // 4. Verificar se o paciente é titular da consulta
+        if (ehPaciente && String(usuario.id) !== String(agendamento.paciente_id)) {
             return res.status(403).json({
-                erro: "Você não tem permissão para cancelar agendamentos."
+                erro: "Você só pode cancelar seus próprios agendamentos."
             });
         }
 
         // 5. Verificar o status atual
-        if (agendamento.status !== "agendado") {
+        if (ehPaciente && agendamento.status === "agendado") {
             return res.status(409).json({
-                erro: "Somente agendamentos com status 'agendado' podem ser cancelados."
+                erro: "Para cancelar uma consulta confirmada, é necessário solicitar o cancelamento à clínica."
+            });
+        }
+
+        if (!["pendente", "agendado"].includes(agendamento.status)) {
+            return res.status(409).json({
+                erro: "Somente consultas pendentes ou agendadas podem ser canceladas."
             });
         }
 
         // 6. Verificar se a consulta já começou
-        // NOW() usa o relógio/fuso configurado no MySQL.
-        const [verificacaoHorario] = await db.query(
-            `SELECT id
-             FROM agendamentos
-             WHERE id = ?
-             AND data_hora_inicio <= NOW()`,
-            [agendamentoId]
-        );
-
-        if (verificacaoHorario.length > 0) {
+        if (!agendamento.antes_do_inicio) {
             return res.status(400).json({
                 erro: "Não é possível cancelar uma consulta que já começou."
             });
         }
 
-        // 7. Cancelar o agendamento
+        // 7. Revalidar o titular, o status e o horário no UPDATE
         const [resultado] = await db.query(
             `UPDATE agendamentos
              SET status = 'cancelado',
                  atualizado_em = NOW()
              WHERE id = ?
-             AND status = 'agendado'
+             AND paciente_id = ?
+             AND status = ?
              AND data_hora_inicio > NOW()`,
-            [agendamentoId]
+            [agendamentoId, agendamento.paciente_id, agendamento.status]
         );
 
         if (resultado.affectedRows === 0) {
