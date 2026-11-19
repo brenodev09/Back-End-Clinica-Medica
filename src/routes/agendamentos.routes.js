@@ -807,7 +807,7 @@ router.patch("/:id/cancelar", autenticarToken, async (req, res) => {
 router.patch("/:id/status", autenticarToken, async (req, res) => {
     try {
         const agendamentoId = Number(req.params.id);
-        const { status } = req.body;
+        const status = req.body?.status;
 
         // 1. Validar ID do agendamento
         if (!Number.isInteger(agendamentoId) || agendamentoId <= 0) {
@@ -825,24 +825,36 @@ router.patch("/:id/status", autenticarToken, async (req, res) => {
             });
         }
 
-        // 3. Validar o novo status
-        const statusPermitidos = ["concluido", "faltou"];
-
-        if (!statusPermitidos.includes(status)) {
-            return res.status(400).json({
-                erro: "O status deve ser 'concluido' ou 'faltou'."
+        if (!["admin", "medico"].includes(usuario.tipo)) {
+            return res.status(403).json({
+                erro: "Você não tem permissão para alterar o status dos agendamentos."
             });
         }
 
-        // 4. Buscar o agendamento
+        // 3. Validar o novo status e a permissão para confirmar
+        const statusPermitidos = ["agendado", "concluido", "faltou"];
+
+        if (!statusPermitidos.includes(status)) {
+            return res.status(400).json({
+                erro: "O status deve ser 'agendado', 'concluido' ou 'faltou'."
+            });
+        }
+
+        const confirmando = status === "agendado";
+
+        if (confirmando && usuario.tipo !== "admin") {
+            return res.status(403).json({
+                erro: "Somente administradores podem confirmar agendamentos."
+            });
+        }
+
+        // 4. Buscar o agendamento e verificar os horários no fuso da sessão MySQL
         const [agendamentos] = await db.query(
             `SELECT
-                id,
                 status,
-                paciente_id,
                 medico_id,
-                data_hora_inicio,
-                data_hora_fim
+                data_hora_inicio > NOW() AS antes_do_inicio,
+                data_hora_fim <= NOW() AS consulta_terminou
              FROM agendamentos
              WHERE id = ?`,
             [agendamentoId]
@@ -856,7 +868,7 @@ router.patch("/:id/status", autenticarToken, async (req, res) => {
 
         const agendamento = agendamentos[0];
 
-        // 5. Verificar permissões
+        // 5. Verificar se o médico é responsável pelo agendamento
         if (usuario.tipo === "medico") {
 
             const [medicos] = await db.query(
@@ -874,45 +886,46 @@ router.patch("/:id/status", autenticarToken, async (req, res) => {
                     erro: "Você só pode alterar o status dos agendamentos da sua agenda."
                 });
             }
-
-        } else if (usuario.tipo !== "admin") {
-            return res.status(403).json({
-                erro: "Você não tem permissão para alterar o status dos agendamentos."
-            });
         }
 
         // 6. Verificar o status atual
-        if (agendamento.status !== "agendado") {
+        const statusAtualEsperado = confirmando ? "pendente" : "agendado";
+
+        if (agendamento.status !== statusAtualEsperado) {
             return res.status(409).json({
-                erro: "Somente agendamentos com status 'agendado' podem ser atualizados."
+                erro: confirmando
+                    ? "Somente agendamentos com status 'pendente' podem ser confirmados."
+                    : "Somente agendamentos com status 'agendado' podem ser atualizados."
             });
         }
 
-        // 7. Verificar se a consulta já terminou
-        // NOW() utiliza o fuso horário da sessão MySQL.
-        const [verificacaoHorario] = await db.query(
-            `SELECT id
-             FROM agendamentos
-             WHERE id = ?
-             AND data_hora_fim <= NOW()`,
-            [agendamentoId]
-        );
+        // 7. Verificar a janela de horário da transição
+        const horarioPermitido = confirmando
+            ? agendamento.antes_do_inicio
+            : agendamento.consulta_terminou;
 
-        if (verificacaoHorario.length === 0) {
+        if (!horarioPermitido) {
             return res.status(400).json({
-                erro: "A consulta ainda não terminou. Não é possível atualizar seu status."
+                erro: confirmando
+                    ? "Não é possível confirmar uma consulta que já começou."
+                    : "A consulta ainda não terminou. Não é possível atualizar seu status."
             });
         }
 
-        // 8. Atualizar o status
+        // 8. Revalidar o responsável, o status e o horário no UPDATE
+        const condicaoHorario = confirmando
+            ? "data_hora_inicio > NOW()"
+            : "data_hora_fim <= NOW()";
+
         const [resultado] = await db.query(
             `UPDATE agendamentos
              SET status = ?,
                  atualizado_em = NOW()
              WHERE id = ?
-             AND status = 'agendado'
-             AND data_hora_fim <= NOW()`,
-            [status, agendamentoId]
+             AND medico_id = ?
+             AND status = ?
+             AND ${condicaoHorario}`,
+            [status, agendamentoId, agendamento.medico_id, statusAtualEsperado]
         );
 
         // 9. Verificar se o UPDATE foi realizado
