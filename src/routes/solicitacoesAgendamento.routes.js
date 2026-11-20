@@ -195,6 +195,77 @@ router.post("/", autenticarToken, async (req, res) => {
     }
 });
 
+router.get("/", autenticarToken, async (req, res) => {
+    const usuario = req.usuario;
 
+    if (!["paciente", "admin"].includes(usuario.tipo)) {
+        return res.status(403).json({ erro: "Você não tem permissão para listar solicitações." });
+    }
+
+    let sql = `
+        SELECT
+            s.id,
+            s.id_agendamento,
+            s.tipo,
+            DATE_FORMAT(s.nova_data, '%Y-%m-%d') AS nova_data,
+            s.novo_horario,
+            s.motivo,
+            s.status,
+            s.solicitado_em,
+            s.analisado_por,
+            s.analisado_em,
+            a.paciente_id,
+            up.nome AS nome_paciente,
+            a.medico_id,
+            um.nome AS nome_medico,
+            e.nome AS especialidade,
+            a.data_hora_inicio,
+            a.data_hora_fim,
+            a.status AS status_agendamento,
+            a.motivo_consulta
+        FROM solicitacoes_agendamento s
+        INNER JOIN agendamentos a ON a.id = s.id_agendamento
+        INNER JOIN usuarios up ON up.id = a.paciente_id
+        INNER JOIN medicos m ON m.id = a.medico_id
+        INNER JOIN usuarios um ON um.id = m.usuario_id
+        INNER JOIN especialidades e ON e.id = m.especialidade_id
+        WHERE 1 = 1`;
+    const parametros = [];
+
+    if (usuario.tipo === "paciente") {
+        sql += " AND a.paciente_id = ?";
+        parametros.push(usuario.id);
+    } else {
+        const { status, tipo } = req.query;
+
+        if (status !== undefined) {
+            if (!statusPermitidos.includes(status)) {
+                return res.status(400).json({ erro: "Status de solicitação inválido." });
+            }
+
+            sql += " AND s.status = ?";
+            parametros.push(status);
+        }
+
+        if (tipo !== undefined) {
+            if (!tiposPermitidos.includes(tipo)) {
+                return res.status(400).json({ erro: "Tipo de solicitação inválido." });
+            }
+
+            sql += " AND s.tipo = ?";
+            parametros.push(tipo);
+        }
+    }
+
+    sql += " ORDER BY s.solicitado_em DESC, s.id DESC";
+
+    try {
+        const [solicitacoes] = await db.execute(sql, parametros);
+        return res.status(200).json(solicitacoes);
+    } catch (error) {
+        console.error("Erro ao listar solicitações de agendamento:", error);
+        return res.status(500).json({ erro: "Erro interno ao listar solicitações de agendamento." });
+    }
+});
 
 export default router;
