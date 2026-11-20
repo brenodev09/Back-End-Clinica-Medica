@@ -1,6 +1,7 @@
 import express from "express";
 import db from "../database.js";
 import { autenticarToken } from "../middlewares/autenticacao.js";
+import { apenasAdmin } from "../middlewares/autorizacao.js";
 
 const router = express.Router();
 const tiposPermitidos = ["reagendamento", "cancelamento"];
@@ -15,7 +16,7 @@ function dataValida(data) {
     return Number.isFinite(dataConsulta.getTime()) && dataConsulta.toISOString().slice(0, 10) === data;
 }
 
-async function horarioDisponivel(conexao, medicoId, novaData, novoHorario) {
+async function buscarHorarioDisponivel(conexao, medicoId, novaData, novoHorario, ignorarAgendamentoId = null) {
     const [horarios] = await conexao.execute(
         `WITH horario AS (
             SELECT TIMESTAMP(?, ?) AS inicio
@@ -38,7 +39,8 @@ async function horarioDisponivel(conexao, medicoId, novaData, novoHorario) {
                   (d.duracao_consulta_minutos + d.intervalo_minutos) * 60
               ) = 0
          )
-         SELECT 1
+         SELECT DATE_FORMAT(s.inicio, '%Y-%m-%d %H:%i:%s') AS inicio,
+                DATE_FORMAT(s.fim, '%Y-%m-%d %H:%i:%s') AS fim
          FROM slots s
          WHERE NOT EXISTS (
              SELECT 1
@@ -50,13 +52,15 @@ async function horarioDisponivel(conexao, medicoId, novaData, novoHorario) {
              SELECT 1
              FROM agendamentos a
              WHERE a.medico_id = ? AND a.status <> 'cancelado'
+               AND (? IS NULL OR a.id <> ?)
                AND a.data_hora_inicio < s.fim AND a.data_hora_fim > s.inicio
          )
+         ORDER BY s.fim
          LIMIT 1`,
-        [novaData, novoHorario, medicoId, medicoId, medicoId]
+        [novaData, novoHorario, medicoId, medicoId, medicoId, ignorarAgendamentoId, ignorarAgendamentoId]
     );
 
-    return horarios.length > 0;
+    return horarios[0];
 }
 
 router.post("/", autenticarToken, async (req, res) => {
@@ -143,7 +147,7 @@ router.post("/", autenticarToken, async (req, res) => {
             return res.status(409).json({ erro: "Já existe uma solicitação pendente para este agendamento." });
         }
 
-        if (reagendamento && !await horarioDisponivel(conexao, agendamento.medico_id, novaData, novoHorario)) {
+        if (reagendamento && !await buscarHorarioDisponivel(conexao, agendamento.medico_id, novaData, novoHorario)) {
             return res.status(409).json({ erro: "O horário solicitado está indisponível na agenda do médico." });
         }
 
@@ -267,5 +271,163 @@ router.get("/", autenticarToken, async (req, res) => {
         return res.status(500).json({ erro: "Erro interno ao listar solicitações de agendamento." });
     }
 });
+
+function analisarSolicitacao(status) {
+    const aprovar = status === "aprovada";
+
+    return async (req, res) => {
+        const id = Number(req.params.id);
+
+        if (!/^\d+$/.test(req.params.id) || !Number.isSafeInteger(id) || id <= 0) {
+            return res.status(400).json({ erro: "ID da solicitação inválido." });
+        }
+
+        let conexao;
+        let transacaoIniciada = false;
+        let bloqueioAgenda;
+
+        try {
+            conexao = await db.getConnection();
+
+            if (aprovar) {
+                const [[solicitacao]] = await conexao.execute(
+                    `SELECT s.tipo, s.status, a.medico_id,
+                            DATE_FORMAT(s.nova_data, '%Y-%m-%d') AS nova_data
+                     FROM solicitacoes_agendamento s
+                     INNER JOIN agendamentos a ON a.id = s.id_agendamento
+                     WHERE s.id = ?`,
+                    [id]
+                );
+
+                if (!solicitacao) {
+                    return res.status(404).json({ erro: "Solicitação não encontrada." });
+                }
+
+                if (solicitacao.status !== "pendente") {
+                    return res.status(409).json({ erro: "A solicitação já foi analisada." });
+                }
+
+                if (solicitacao.tipo === "reagendamento" && dataValida(solicitacao.nova_data)) {
+                    // Usa a mesma chave do POST de agendamentos, antes de iniciar a transação.
+                    const chave = `agenda:${solicitacao.medico_id}:${solicitacao.nova_data}`;
+                    const [[bloqueio]] = await conexao.execute("SELECT GET_LOCK(?, 10) AS adquirido", [chave]);
+
+                    if (bloqueio.adquirido !== 1) {
+                        return res.status(503).json({ erro: "A agenda está sendo atualizada. Tente novamente." });
+                    }
+
+                    bloqueioAgenda = chave;
+                }
+            }
+
+            await conexao.beginTransaction();
+            transacaoIniciada = true;
+
+            const [[solicitacao]] = await conexao.execute(
+                `SELECT id_agendamento, tipo, status, novo_horario,
+                        DATE_FORMAT(nova_data, '%Y-%m-%d') AS nova_data
+                 FROM solicitacoes_agendamento WHERE id = ? FOR UPDATE`,
+                [id]
+            );
+
+            if (!solicitacao) {
+                return res.status(404).json({ erro: "Solicitação não encontrada." });
+            }
+
+            if (solicitacao.status !== "pendente") {
+                return res.status(409).json({ erro: "A solicitação já foi analisada." });
+            }
+
+            if (aprovar) {
+                const agendamentoId = solicitacao.id_agendamento;
+                const [[agendamento]] = await conexao.execute(
+                    `SELECT medico_id, status, data_hora_inicio > NOW() AS futuro
+                     FROM agendamentos WHERE id = ? FOR UPDATE`,
+                    [agendamentoId]
+                );
+
+                if (!agendamento || agendamento.status !== "agendado" || !agendamento.futuro) {
+                    return res.status(409).json({ erro: "A consulta precisa estar agendada e ainda não ter começado." });
+                }
+
+                let resultado;
+
+                if (solicitacao.tipo === "cancelamento") {
+                    [resultado] = await conexao.execute(
+                        `UPDATE agendamentos SET status = 'cancelado', atualizado_em = NOW()
+                         WHERE id = ? AND status = 'agendado' AND data_hora_inicio > NOW()`,
+                        [agendamentoId]
+                    );
+                } else {
+                    const { nova_data, novo_horario } = solicitacao;
+
+                    if (!dataValida(nova_data) || !/^([01]\d|2[0-3]):[0-5]\d:[0-5]\d$/.test(novo_horario ?? "")) {
+                        return res.status(409).json({ erro: "A solicitação contém uma data ou um horário inválido." });
+                    }
+
+                    if (bloqueioAgenda !== `agenda:${agendamento.medico_id}:${nova_data}`) {
+                        return res.status(409).json({ erro: "Os dados da agenda foram alterados. Tente novamente." });
+                    }
+
+                    const horario = await buscarHorarioDisponivel(
+                        conexao, agendamento.medico_id, nova_data, novo_horario, agendamentoId
+                    );
+
+                    if (!horario) {
+                        return res.status(409).json({ erro: "O horário solicitado está indisponível na agenda do médico." });
+                    }
+
+                    [resultado] = await conexao.execute(
+                        `UPDATE agendamentos
+                         SET data_hora_inicio = ?, data_hora_fim = ?, atualizado_em = NOW()
+                         WHERE id = ? AND status = 'agendado' AND data_hora_inicio > NOW() AND ? > NOW()`,
+                        [horario.inicio, horario.fim, agendamentoId, horario.inicio]
+                    );
+                }
+
+                if (resultado.affectedRows !== 1) {
+                    return res.status(409).json({ erro: "A consulta ou o horário solicitado não está mais disponível." });
+                }
+            }
+
+            const [resultado] = await conexao.execute(
+                `UPDATE solicitacoes_agendamento
+                 SET status = ?, analisado_por = ?, analisado_em = NOW()
+                 WHERE id = ? AND status = 'pendente'`,
+                [status, req.usuario.id, id]
+            );
+
+            if (resultado.affectedRows !== 1) {
+                return res.status(409).json({ erro: "A solicitação já foi analisada." });
+            }
+
+            await conexao.commit();
+            transacaoIniciada = false;
+
+            return res.status(200).json({ mensagem: `Solicitação ${status} com sucesso.` });
+        } catch (error) {
+            console.error("Erro ao analisar solicitação de agendamento:", error);
+            return res.status(500).json({ erro: "Erro interno ao analisar solicitação de agendamento." });
+        } finally {
+            if (conexao) {
+                try {
+                    if (transacaoIniciada) {
+                        await conexao.rollback();
+                    }
+                    if (bloqueioAgenda) {
+                        await conexao.execute("SELECT RELEASE_LOCK(?)", [bloqueioAgenda]);
+                    }
+                    conexao.release();
+                } catch (error) {
+                    conexao.destroy();
+                    console.error("Erro ao encerrar análise de solicitação de agendamento:", error);
+                }
+            }
+        }
+    };
+}
+
+router.patch("/:id/aprovar", autenticarToken, apenasAdmin, analisarSolicitacao("aprovada"));
+router.patch("/:id/recusar", autenticarToken, apenasAdmin, analisarSolicitacao("recusada"));
 
 export default router;
