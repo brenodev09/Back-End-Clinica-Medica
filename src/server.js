@@ -8,6 +8,7 @@ import MedicosRoutes from "./routes/medicos.routes.js"
 import DiponibilidadesMedicoRoutes from "./routes/disponibilidadesMedicos.routes.js"
 import BloqueiosAgendaRoutes from "./routes/bloqueiosAgenda.routes.js"
 import AgendamentosRoutes from "./routes/agendamentos.routes.js"
+import SolicitacoesAgendamentoRoutes from "./routes/solicitacoesAgendamento.routes.js"
 
 import { pastaUsuarios, pastaMedicos, pastaEspecialidades } from "./config/multer.js"
 
@@ -51,6 +52,7 @@ app.use("/medicos", MedicosRoutes)
 app.use("/disponibilidadesMedicos", DiponibilidadesMedicoRoutes)
 app.use("/bloqueiosAgendaMedico", BloqueiosAgendaRoutes)
 app.use("/agendamentos", AgendamentosRoutes)
+app.use("/solicitacoes-agendamento", SolicitacoesAgendamentoRoutes)
 
 
 app.listen(3000, () => {
