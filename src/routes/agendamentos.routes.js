@@ -526,7 +526,6 @@ router.post("/", autenticarToken, async (req, res) => {
              INNER JOIN usuarios u
                 ON u.id = m.usuario_id
              WHERE m.id = ?
-               AND m.ativo = TRUE
                AND u.ativo = TRUE
                AND u.tipo = 'medico'`,
             [medicoId]
