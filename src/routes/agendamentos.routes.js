@@ -5,6 +5,161 @@ import { autenticarToken } from "../middlewares/autenticacao.js";
 
 const router = express.Router();
 
+// Formato aceito: YYYY-MM-DD HH:mm:ss
+const formatoDataHora =
+    /^\d{4}-\d{2}-\d{2} ([01]\d|2[0-3]):[0-5]\d:[0-5]\d$/;
+
+// Converter horário para segundos
+const horaParaSegundos = (hora) => {
+    const [h, m, s] = hora.split(":").map(Number);
+
+    return h * 3600 + m * 60 + s;
+};
+
+// Converter segundos para HH:mm:ss
+const segundosParaHora = (segundos) => {
+    const h = Math.floor(segundos / 3600);
+    const m = Math.floor((segundos % 3600) / 60);
+    const s = segundos % 60;
+
+    return [h, m, s]
+        .map(valor => String(valor).padStart(2, "0"))
+        .join(":");
+};
+
+function interpretarDataHora(dataHoraInicio) {
+    const [data, hora] = dataHoraInicio.split(" ");
+    const [ano, mes, dia] = data.split("-").map(Number);
+    const dataConsulta = new Date(Date.UTC(ano, mes - 1, dia));
+
+    if (
+        dataConsulta.getUTCFullYear() !== ano ||
+        dataConsulta.getUTCMonth() !== mes - 1 ||
+        dataConsulta.getUTCDate() !== dia
+    ) {
+        return null;
+    }
+
+    return { data, hora, diaSemana: dataConsulta.getUTCDay() };
+}
+
+function motivoValido(motivo) {
+    return motivo == null || (typeof motivo === "string" && motivo.trim().length <= 500);
+}
+
+async function validarHorarioAgenda(conexao, medicoId, data_hora_inicio, horario, ignorarId = null) {
+    const { data, hora, diaSemana } = horario;
+
+    const [disponibilidades] = await conexao.query(
+        `SELECT
+            hora_inicio,
+            hora_fim,
+            duracao_consulta_minutos,
+            intervalo_minutos
+         FROM disponibilidades_medicos
+         WHERE medico_id = ?
+           AND dia_semana = ?
+           AND ativo = TRUE`,
+        [medicoId, diaSemana]
+    );
+
+    let dataHoraFim = null;
+
+    const inicioSolicitado = horaParaSegundos(hora);
+
+    for (const disponibilidade of disponibilidades) {
+
+        const inicioAtendimento = horaParaSegundos(
+            disponibilidade.hora_inicio
+        );
+
+        const fimAtendimento = horaParaSegundos(
+            disponibilidade.hora_fim
+        );
+
+        const duracao = Number(
+            disponibilidade.duracao_consulta_minutos
+        ) * 60;
+
+        const intervalo = Number(
+            disponibilidade.intervalo_minutos
+        ) * 60;
+
+        if (
+            !Number.isInteger(duracao) ||
+            duracao <= 0 ||
+            !Number.isInteger(intervalo) ||
+            intervalo < 0
+        ) {
+            continue;
+        }
+
+        // Gerar os slots conforme a disponibilidade
+        for (
+            let horario = inicioAtendimento;
+            horario + duracao <= fimAtendimento;
+            horario += duracao + intervalo
+        ) {
+
+            if (horario === inicioSolicitado) {
+
+                dataHoraFim =
+                    `${data} ${segundosParaHora(horario + duracao)}`;
+
+                break;
+            }
+        }
+
+        if (dataHoraFim) {
+            break;
+        }
+    }
+
+    if (!dataHoraFim) {
+        return { status: 400, erro: "O horário solicitado não pertence à disponibilidade do médico." };
+    }
+
+    const [bloqueios] = await conexao.query(
+        `SELECT id
+         FROM bloqueios_agenda
+         WHERE medico_id = ?
+           AND ativo = TRUE
+           AND data_hora_inicio < ?
+           AND data_hora_fim > ?`,
+        [
+            medicoId,
+            dataHoraFim,
+            data_hora_inicio
+        ]
+    );
+
+    if (bloqueios.length > 0) {
+        return { status: 409, erro: "O horário está bloqueado na agenda do médico." };
+    }
+
+    // Somente consultas canceladas liberam o horário.
+    const parametros = [medicoId, dataHoraFim, data_hora_inicio];
+    if (ignorarId !== null) {
+        parametros.push(ignorarId);
+    }
+
+    const [conflitos] = await conexao.query(
+        `SELECT id
+         FROM agendamentos
+         WHERE medico_id = ?
+           AND status <> 'cancelado'
+           AND data_hora_inicio < ?
+           AND data_hora_fim > ?${ignorarId === null ? "" : " AND id <> ?"}`,
+        parametros
+    );
+
+    if (conflitos.length > 0) {
+        return { status: 409, erro: "O médico já possui um agendamento ou solicitação pendente nesse período." };
+    }
+
+    return { dataHoraFim };
+}
+
 /* ==========================================
    LISTAR AGENDAMENTOS
 ========================================== */
@@ -204,27 +359,6 @@ router.post("/", autenticarToken, async (req, res) => {
     let transacaoIniciada = false;
     let chaveBloqueio = null;
 
-    // Formato aceito: YYYY-MM-DD HH:mm:ss
-    const formatoDataHora =
-        /^\d{4}-\d{2}-\d{2} ([01]\d|2[0-3]):[0-5]\d:[0-5]\d$/;
-
-    // Converter horário para segundos
-    const horaParaSegundos = (hora) => {
-        const [h, m, s] = hora.split(":").map(Number);
-
-        return h * 3600 + m * 60 + s;
-    };
-
-    // Converter segundos para HH:mm:ss
-    const segundosParaHora = (segundos) => {
-        const h = Math.floor(segundos / 3600);
-        const m = Math.floor((segundos % 3600) / 60);
-        const s = segundos % 60;
-
-        return [h, m, s]
-            .map(valor => String(valor).padStart(2, "0"))
-            .join(":");
-    };
 
     try {
         const usuario = req.usuario;
@@ -269,14 +403,7 @@ router.post("/", autenticarToken, async (req, res) => {
             });
         }
 
-        if (
-            motivo_consulta !== undefined &&
-            motivo_consulta !== null &&
-            (
-                typeof motivo_consulta !== "string" ||
-                motivo_consulta.trim().length > 500
-            )
-        ) {
+        if (!motivoValido(motivo_consulta)) {
             return res.status(400).json({
                 erro: "O motivo da consulta deve ter até 500 caracteres."
             });
@@ -312,23 +439,15 @@ router.post("/", autenticarToken, async (req, res) => {
         // 4. VALIDAR DATA E HORÁRIO
         // ======================================
 
-        const [data, hora] = data_hora_inicio.split(" ");
-        const [ano, mes, dia] = data.split("-").map(Number);
+        const horario = interpretarDataHora(data_hora_inicio);
 
-        const dataConsulta = new Date(
-            Date.UTC(ano, mes - 1, dia)
-        );
-
-        // Impedir datas inexistentes
-        if (
-            dataConsulta.getUTCFullYear() !== ano ||
-            dataConsulta.getUTCMonth() !== mes - 1 ||
-            dataConsulta.getUTCDate() !== dia
-        ) {
+        if (!horario) {
             return res.status(400).json({
                 erro: "A data informada é inválida."
             });
         }
+
+        const { data } = horario;
 
         // O servidor deve usar o fuso da clínica.
         const agora = new Date();
@@ -419,146 +538,12 @@ router.post("/", autenticarToken, async (req, res) => {
             });
         }
 
-        // ======================================
-        // 8. BUSCAR DISPONIBILIDADES
-        // ======================================
-
-        const diaSemana = dataConsulta.getUTCDay();
-
-        const [disponibilidades] = await conexao.query(
-            `SELECT
-                hora_inicio,
-                hora_fim,
-                duracao_consulta_minutos,
-                intervalo_minutos
-             FROM disponibilidades_medicos
-             WHERE medico_id = ?
-               AND dia_semana = ?
-               AND ativo = TRUE`,
-            [medicoId, diaSemana]
+        const { dataHoraFim, status, erro } = await validarHorarioAgenda(
+            conexao, medicoId, data_hora_inicio, horario
         );
 
-        // ======================================
-        // 9. VALIDAR SLOT DE ATENDIMENTO
-        // ======================================
-
-        let dataHoraFim = null;
-
-        const inicioSolicitado = horaParaSegundos(hora);
-
-        for (const disponibilidade of disponibilidades) {
-
-            const inicioAtendimento = horaParaSegundos(
-                disponibilidade.hora_inicio
-            );
-
-            const fimAtendimento = horaParaSegundos(
-                disponibilidade.hora_fim
-            );
-
-            const duracao = Number(
-                disponibilidade.duracao_consulta_minutos
-            ) * 60;
-
-            const intervalo = Number(
-                disponibilidade.intervalo_minutos
-            ) * 60;
-
-            if (
-                !Number.isInteger(duracao) ||
-                duracao <= 0 ||
-                !Number.isInteger(intervalo) ||
-                intervalo < 0
-            ) {
-                continue;
-            }
-
-            // Gerar os slots conforme a disponibilidade
-            for (
-                let horario = inicioAtendimento;
-                horario + duracao <= fimAtendimento;
-                horario += duracao + intervalo
-            ) {
-
-                if (horario === inicioSolicitado) {
-
-                    dataHoraFim =
-                        `${data} ${segundosParaHora(horario + duracao)}`;
-
-                    break;
-                }
-            }
-
-            if (dataHoraFim) {
-                break;
-            }
-        }
-
-        if (!dataHoraFim) {
-            return res.status(400).json({
-                erro: "O horário solicitado não pertence à disponibilidade do médico."
-            });
-        }
-
-        // ======================================
-        // 10. VERIFICAR BLOQUEIOS DA AGENDA
-        // ======================================
-
-        const [bloqueios] = await conexao.query(
-            `SELECT id
-             FROM bloqueios_agenda
-             WHERE medico_id = ?
-               AND ativo = TRUE
-               AND data_hora_inicio < ?
-               AND data_hora_fim > ?`,
-            [
-                medicoId,
-                dataHoraFim,
-                data_hora_inicio
-            ]
-        );
-
-        if (bloqueios.length > 0) {
-            return res.status(409).json({
-                erro: "O horário está bloqueado na agenda do médico."
-            });
-        }
-
-        // ======================================
-        // 11. VERIFICAR CONFLITOS
-        // ======================================
-
-        /*
-          NOVA REGRA:
-
-          pendente  -> horário reservado
-          agendado  -> horário reservado
-          concluido -> horário ocupado
-          faltou    -> horário ocupado
-          cancelado -> horário liberado
-
-          Somente consultas canceladas não
-          impedem um novo agendamento.
-        */
-
-        const [conflitos] = await conexao.query(
-            `SELECT id
-             FROM agendamentos
-             WHERE medico_id = ?
-               AND status <> 'cancelado'
-               AND data_hora_inicio < ?
-               AND data_hora_fim > ?`,
-            [
-                medicoId,
-                dataHoraFim,
-                data_hora_inicio
-            ]
-        );
-
-        if (conflitos.length > 0) {
-            return res.status(409).json({
-                erro: "O médico já possui um agendamento ou solicitação pendente nesse período."
-            });
+        if (erro) {
+            return res.status(status).json({ erro });
         }
 
         // ======================================
@@ -663,16 +648,171 @@ router.post("/", autenticarToken, async (req, res) => {
     }
 });
 
-// MANTENHA ABAIXO DESTE PONTO AS ROTAS PATCH
-// /:id/cancelar
-// /:id/status
-//
-// E, NO FINAL DO ARQUIVO:
-// export default router;
+router.patch("/:id", autenticarToken, async (req, res) => {
+    const usuario = req.usuario;
+    const agendamentoId = Number(req.params.id);
+    const { data_hora_inicio, motivo_consulta } = req.body ?? {};
 
+    if (!usuario) {
+        return res.status(401).json({ erro: "Usuário não autenticado." });
+    }
 
+    if (!["paciente", "admin"].includes(usuario.tipo)) {
+        return res.status(403).json({ erro: "Você não tem permissão para editar agendamentos." });
+    }
 
+    if (!/^\d+$/.test(req.params.id) || !Number.isSafeInteger(agendamentoId) || agendamentoId <= 0) {
+        return res.status(400).json({ erro: "ID do agendamento inválido." });
+    }
 
+    if (data_hora_inicio === undefined && motivo_consulta === undefined) {
+        return res.status(400).json({ erro: "Informe a data/hora ou o motivo da consulta." });
+    }
+
+    if (!motivoValido(motivo_consulta)) {
+        return res.status(400).json({ erro: "O motivo da consulta deve ter até 500 caracteres." });
+    }
+
+    let horario;
+    if (data_hora_inicio !== undefined) {
+        if (typeof data_hora_inicio !== "string" || !formatoDataHora.test(data_hora_inicio)) {
+            return res.status(400).json({ erro: "Informe a data/hora no formato YYYY-MM-DD HH:mm:ss." });
+        }
+
+        horario = interpretarDataHora(data_hora_inicio);
+        if (!horario) {
+            return res.status(400).json({ erro: "A data informada é inválida." });
+        }
+    }
+
+    const sqlAgendamento = `
+        SELECT paciente_id, medico_id, status, motivo_consulta, atualizado_em,
+               DATE_FORMAT(data_hora_inicio, '%Y-%m-%d %H:%i:%s') AS inicio,
+               DATE_FORMAT(data_hora_fim, '%Y-%m-%d %H:%i:%s') AS fim,
+               data_hora_inicio > NOW() AS futuro
+        FROM agendamentos
+        WHERE id = ?`;
+    let conexao;
+    let transacaoIniciada = false;
+    const bloqueiosAgenda = [];
+
+    try {
+        conexao = await db.getConnection();
+        const [[original]] = await conexao.execute(sqlAgendamento, [agendamentoId]);
+
+        if (!original) {
+            return res.status(404).json({ erro: "Agendamento não encontrado." });
+        }
+
+        if (usuario.tipo === "paciente" && String(usuario.id) !== String(original.paciente_id)) {
+            return res.status(403).json({ erro: "Você só pode editar seus próprios agendamentos." });
+        }
+
+        if (original.status !== "pendente" || !original.futuro) {
+            return res.status(409).json({ erro: "Somente consultas pendentes que ainda não começaram podem ser editadas." });
+        }
+
+        const dataOriginal = original.inicio.slice(0, 10);
+        const datas = [...new Set([dataOriginal, horario?.data ?? dataOriginal])].sort();
+
+        // Adquirir os bloqueios sempre na mesma ordem, inclusive em trocas entre duas datas.
+        for (const data of datas) {
+            const chave = `agenda:${original.medico_id}:${data}`;
+            const [[bloqueio]] = await conexao.execute("SELECT GET_LOCK(?, 10) AS adquirido", [chave]);
+
+            if (bloqueio.adquirido !== 1) {
+                return res.status(503).json({ erro: "A agenda está sendo atualizada. Tente novamente." });
+            }
+
+            bloqueiosAgenda.push(chave);
+        }
+
+        await conexao.beginTransaction();
+        transacaoIniciada = true;
+
+        const [[atual]] = await conexao.execute(`${sqlAgendamento} FOR UPDATE`, [agendamentoId]);
+
+        if (
+            !atual || atual.status !== "pendente" || !atual.futuro ||
+            atual.medico_id !== original.medico_id || atual.paciente_id !== original.paciente_id ||
+            atual.inicio !== original.inicio || atual.fim !== original.fim ||
+            atual.motivo_consulta !== original.motivo_consulta ||
+            Number(atual.atualizado_em) !== Number(original.atualizado_em)
+        ) {
+            return res.status(409).json({ erro: "O agendamento foi alterado ou não está mais disponível para edição." });
+        }
+
+        const inicio = data_hora_inicio ?? atual.inicio;
+        let fim = atual.fim;
+
+        if (horario) {
+            const [[{ futuro }]] = await conexao.execute("SELECT CAST(? AS DATETIME) > NOW() AS futuro", [inicio]);
+            if (!futuro) {
+                return res.status(400).json({ erro: "Não é possível agendar consultas em horários passados." });
+            }
+
+            const { dataHoraFim, status, erro } = await validarHorarioAgenda(
+                conexao, atual.medico_id, inicio, horario, agendamentoId
+            );
+
+            if (erro) {
+                return res.status(status).json({ erro });
+            }
+
+            fim = dataHoraFim;
+        }
+
+        const motivo = motivo_consulta === undefined ? atual.motivo_consulta : motivo_consulta?.trim() || null;
+        const [resultado] = await conexao.execute(
+            `UPDATE agendamentos
+             SET data_hora_inicio = ?, data_hora_fim = ?, motivo_consulta = ?, atualizado_em = NOW()
+             WHERE id = ? AND status = 'pendente'
+               AND data_hora_inicio = ? AND data_hora_inicio > NOW()
+               AND CAST(? AS DATETIME) > NOW()`,
+            [inicio, fim, motivo, agendamentoId, atual.inicio, inicio]
+        );
+
+        if (resultado.affectedRows !== 1) {
+            return res.status(409).json({ erro: "O agendamento não está mais disponível para edição." });
+        }
+
+        await conexao.commit();
+        transacaoIniciada = false;
+
+        return res.status(200).json({
+            mensagem: "Agendamento atualizado com sucesso.",
+            agendamento: {
+                id: agendamentoId,
+                paciente_id: atual.paciente_id,
+                medico_id: atual.medico_id,
+                data_hora_inicio: inicio,
+                data_hora_fim: fim,
+                status: "pendente",
+                motivo_consulta: motivo
+            }
+        });
+    } catch (error) {
+        console.error("Erro ao editar agendamento:", error);
+        return res.status(500).json({ erro: "Erro interno ao editar agendamento." });
+    } finally {
+        if (conexao) {
+            try {
+                if (transacaoIniciada) {
+                    await conexao.rollback();
+                }
+
+                for (const chave of bloqueiosAgenda.reverse()) {
+                    await conexao.execute("SELECT RELEASE_LOCK(?)", [chave]);
+                }
+
+                conexao.release();
+            } catch (error) {
+                conexao.destroy();
+                console.error("Erro ao encerrar edição de agendamento:", error);
+            }
+        }
+    }
+});
 
 router.patch("/:id/cancelar", autenticarToken, async (req, res) => {
     try {
