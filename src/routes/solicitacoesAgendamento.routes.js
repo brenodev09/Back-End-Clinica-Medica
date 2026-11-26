@@ -154,8 +154,8 @@ router.post("/", autenticarToken, async (req, res) => {
         // Revalida os horários no momento da gravação.
         const [resultado] = await conexao.execute(
             `INSERT INTO solicitacoes_agendamento
-                (id_agendamento, tipo, nova_data, novo_horario, motivo, status)
-             SELECT id, ?, ?, ?, ?, 'pendente'
+                (id_agendamento, tipo, nova_data, novo_horario, motivo, status, data_hora_inicio_original)
+             SELECT id, ?, ?, ?, ?, 'pendente', data_hora_inicio
              FROM agendamentos
              WHERE id = ? AND data_hora_inicio > NOW()
                AND COALESCE(TIMESTAMP(?, ?) > NOW(), TRUE)`,
@@ -210,6 +210,7 @@ router.get("/", autenticarToken, async (req, res) => {
         SELECT
             s.id,
             s.id_agendamento,
+            s.data_hora_inicio_original,
             s.tipo,
             DATE_FORMAT(s.nova_data, '%Y-%m-%d') AS nova_data,
             s.novo_horario,
