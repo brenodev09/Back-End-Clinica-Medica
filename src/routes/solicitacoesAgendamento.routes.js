@@ -215,6 +215,7 @@ router.get("/", autenticarToken, async (req, res) => {
             DATE_FORMAT(s.nova_data, '%Y-%m-%d') AS nova_data,
             s.novo_horario,
             s.motivo,
+            s.motivo_recusa,
             s.status,
             s.solicitado_em,
             s.analisado_por,
@@ -281,6 +282,16 @@ function analisarSolicitacao(status) {
 
         if (!/^\d+$/.test(req.params.id) || !Number.isSafeInteger(id) || id <= 0) {
             return res.status(400).json({ erro: "ID da solicitação inválido." });
+        }
+
+        const motivoRecusa = !aprovar && typeof req.body?.motivo_recusa === "string"
+            ? req.body.motivo_recusa.trim()
+            : null;
+
+        if (!aprovar && (!motivoRecusa || Buffer.byteLength(motivoRecusa, "utf8") > 65535)) {
+            return res.status(400).json({
+                erro: "Informe um motivo para a recusa com até 65.535 bytes."
+            });
         }
 
         let conexao;
@@ -393,9 +404,9 @@ function analisarSolicitacao(status) {
 
             const [resultado] = await conexao.execute(
                 `UPDATE solicitacoes_agendamento
-                 SET status = ?, analisado_por = ?, analisado_em = NOW()
+                 SET status = ?, motivo_recusa = ?, analisado_por = ?, analisado_em = NOW()
                  WHERE id = ? AND status = 'pendente'`,
-                [status, req.usuario.id, id]
+                [status, motivoRecusa, req.usuario.id, id]
             );
 
             if (resultado.affectedRows !== 1) {
