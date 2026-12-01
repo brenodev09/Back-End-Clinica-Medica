@@ -5,6 +5,17 @@ import { autenticarToken } from "../middlewares/autenticacao.js";
 
 const router = express.Router();
 
+const formatoRelogioClinica = new Intl.DateTimeFormat("pt-BR", {
+    timeZone: "America/Sao_Paulo",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hourCycle: "h23"
+});
+
 // Formato aceito: YYYY-MM-DD HH:mm:ss
 const formatoDataHora =
     /^\d{4}-\d{2}-\d{2} ([01]\d|2[0-3]):[0-5]\d:[0-5]\d$/;
@@ -181,8 +192,18 @@ router.get("/", autenticarToken, async (req, res) => {
             id_paciente,
             data_inicio,
             data_fim,
-            status
+            status,
+            proximos_hoje
         } = req.query;
+
+        const listarProximosHoje = proximos_hoje === "true";
+        if (proximos_hoje !== undefined && !listarProximosHoje) {
+            return res.status(400).json({ erro: "Filtro proximos_hoje inválido." });
+        }
+
+        if (listarProximosHoje && usuario.tipo !== "admin") {
+            return res.status(403).json({ erro: "Filtro permitido somente para administradores." });
+        }
 
         // 3. Consulta inicial
         let sql = `
@@ -198,6 +219,7 @@ router.get("/", autenticarToken, async (req, res) => {
                 e.nome AS especialidade,
 
                 a.data_hora_inicio,
+                ${listarProximosHoje ? "DATE_FORMAT(a.data_hora_inicio, '%H:%i') AS horario," : ""}
                 a.data_hora_fim,
                 a.status,
                 a.motivo_consulta,
@@ -326,7 +348,24 @@ router.get("/", autenticarToken, async (req, res) => {
         }
 
         // 8. Ordenar por data e horário
+        if (listarProximosHoje) {
+            const { year, month, day, hour, minute, second } = Object.fromEntries(
+                formatoRelogioClinica.formatToParts(new Date()).map(({ type, value }) => [type, value])
+            );
+            const hoje = `${year}-${month}-${day}`;
+            const agora = `${hoje} ${hour}:${minute}:${second}`;
+
+            // O DATETIME da agenda armazena a hora local da clínica.
+            sql += ` AND a.data_hora_inicio >= ?
+                     AND a.data_hora_inicio < DATE_ADD(DATE(?), INTERVAL 1 DAY)
+                     AND a.status IN ('pendente', 'agendado')`;
+            parametros.push(agora, hoje);
+        }
+
         sql += " ORDER BY a.data_hora_inicio ASC";
+        if (listarProximosHoje) {
+            sql += ", a.id ASC LIMIT 5";
+        }
 
         // 9. Executar consulta
         const [agendamentos] = await db.query(
