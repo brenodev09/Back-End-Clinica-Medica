@@ -161,7 +161,7 @@ export async function listarProximasDisponibilidades({ periodo, especialidadeId,
     const filtros = condicoes.join(" AND ")
 
     const [disponibilidades] = await db.query(
-        `SELECT m.id AS medico_id, u.nome AS nome_medico, u.foto_perfil AS foto,
+        `SELECT m.id AS medico_id, u.nome AS nome_medico, COALESCE(m.foto_perfil, u.foto_perfil) AS foto,
                 e.id AS especialidade_id, e.nome AS especialidade,
                 d.dia_semana, d.hora_inicio, d.hora_fim,
                 d.duracao_consulta_minutos, d.intervalo_minutos

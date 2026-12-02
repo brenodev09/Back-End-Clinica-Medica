@@ -224,7 +224,7 @@ router.get("/", autenticarToken, async (req, res) => {
 
                 a.medico_id,
                 um.nome AS nome_medico,
-                ${listarProxima ? "um.foto_perfil AS foto_medico, DATE_FORMAT(a.data_hora_inicio, '%Y-%m-%d') AS data_local, DATE_FORMAT(a.data_hora_inicio, '%H:%i') AS horario," : ""}
+                ${listarProxima ? "COALESCE(m.foto_perfil, um.foto_perfil) AS foto_medico, DATE_FORMAT(a.data_hora_inicio, '%Y-%m-%d') AS data_local, DATE_FORMAT(a.data_hora_inicio, '%H:%i') AS horario," : ""}
                 e.nome AS especialidade,
 
                 a.data_hora_inicio,

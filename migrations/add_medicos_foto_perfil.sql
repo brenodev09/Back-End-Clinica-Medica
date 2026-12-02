@@ -1,0 +1,1 @@
+ALTER TABLE medicos ADD COLUMN foto_perfil VARCHAR(255) NULL;

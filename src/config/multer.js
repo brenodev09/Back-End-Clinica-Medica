@@ -88,12 +88,23 @@ const fileFilter = (req, file, cb) => {
     }
 }
 
-const upload = multer({
-    storage,
+const opcoesUpload = {
     fileFilter,
     limits: {
         fileSize: 5 * 1024 * 1024
     }
+}
+
+export const uploadFotoMedico = multer({
+    ...opcoesUpload,
+    // O Multer sinaliza o limite ao atingi-lo. Permite arquivos de exatamente 5 MB.
+    limits: { fileSize: opcoesUpload.limits.fileSize + 1 },
+    storage: multer.memoryStorage()
+})
+
+const upload = multer({
+    ...opcoesUpload,
+    storage
 })
 
 export default upload

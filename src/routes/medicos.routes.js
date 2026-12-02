@@ -1,6 +1,10 @@
 import express from "express"
 import bcrypt from "bcryptjs"
+import { randomUUID } from "node:crypto"
+import { unlink, writeFile } from "node:fs/promises"
+import path from "node:path"
 import db from "../database.js"
+import { pastaMedicos, uploadFotoMedico } from "../config/multer.js"
 import { apenasAdmin } from "../middlewares/autorizacao.js"
 import { autenticarToken } from "../middlewares/autenticacao.js"
 import { gerarHorariosDoDia, listarProximasDisponibilidades } from "../services/disponibilidades.service.js"
@@ -17,7 +21,8 @@ const SELECT_MEDICO = `
         u.email,
         u.telefone,
         u.cpf,
-        u.foto_perfil as foto,
+        m.foto_perfil,
+        coalesce(m.foto_perfil, u.foto_perfil) as foto,
         u.ativo,
         m.crm,
         m.uf_crm,
@@ -28,6 +33,70 @@ const SELECT_MEDICO = `
     left join especialidades e on e.id = m.especialidade_id
 `
 
+
+const assinaturaJpeg = Buffer.from("ffd8ff", "hex")
+const assinaturaPng = Buffer.from("89504e470d0a1a0a", "hex")
+
+function extensaoDaFoto({ buffer, mimetype }) {
+    if ((mimetype === "image/jpeg" || mimetype === "image/jpg") &&
+        buffer.subarray(0, 3).equals(assinaturaJpeg)) return ".jpg"
+
+    if (mimetype === "image/png" &&
+        buffer.subarray(0, 8).equals(assinaturaPng)) return ".png"
+
+    if (mimetype === "image/webp" &&
+        buffer.toString("ascii", 0, 4) === "RIFF" &&
+        buffer.toString("ascii", 8, 12) === "WEBP") return ".webp"
+
+    return null
+}
+
+const receberArquivoFoto = uploadFotoMedico.single("foto_perfil")
+
+function receberFoto(req, res, next) {
+    receberArquivoFoto(req, res, (erro) => {
+        if (erro) {
+            const mensagem = erro.code === "LIMIT_FILE_SIZE"
+                ? "A imagem deve ter no máximo 5 MB"
+                : "Envie uma única imagem JPG, JPEG, PNG ou WEBP no campo foto_perfil"
+            return res.status(400).json({ erro: mensagem })
+        }
+
+        if (req.file) {
+            const extensao = extensaoDaFoto(req.file)
+            if (!extensao) {
+                return res.status(400).json({ erro: "O conteúdo da imagem deve corresponder ao formato JPG, JPEG, PNG ou WEBP" })
+            }
+
+            req.file.filename = `${randomUUID()}${extensao}`
+        }
+
+        next()
+    })
+}
+
+function caminhoDaFoto(file) {
+    return file ? `/uploads/medicos/${file.filename}` : null
+}
+
+async function confirmarAlteracoesMedico(conexao, file) {
+    if (file) {
+        const arquivo = path.join(pastaMedicos, file.filename)
+        try {
+            await writeFile(arquivo, file.buffer, { flag: "wx" })
+        } catch (erro) {
+            if (erro.code !== "EEXIST") {
+                await unlink(arquivo).catch((erroLimpeza) => {
+                    if (erroLimpeza.code !== "ENOENT") console.error(erroLimpeza)
+                })
+            }
+            throw erro
+        }
+    }
+
+    // Se a conexão cair durante o commit, o arquivo ainda pode estar referenciado.
+    await conexao.commit()
+}
 
 // Busca o primeiro horário livre em até 14 dias, incluindo hoje.
 const DIAS_BUSCA_HORARIO = 14
@@ -85,7 +154,8 @@ router.get("/especialidade/:especialidadeId", autenticarToken, async (req, res) 
             `SELECT
                 m.id,
                 u.nome,
-                u.foto_perfil AS foto,
+                m.foto_perfil,
+                COALESCE(m.foto_perfil, u.foto_perfil) AS foto,
                 m.crm,
                 m.uf_crm,
                 m.especialidade_id,
@@ -273,7 +343,7 @@ router.get("/:id", autenticarToken, apenasAdmin, async (req, res) => {
 
 
 
-router.post("/", autenticarToken, apenasAdmin, async (req, res) => {
+router.post("/", autenticarToken, apenasAdmin, receberFoto, async (req, res) => {
     let conexao;
 
     try {
@@ -286,17 +356,15 @@ router.post("/", autenticarToken, apenasAdmin, async (req, res) => {
             uf_crm,
             especialidade_id,
             senha
-        } = req.body;
+        } = req.body ?? {};
 
         // 1. Validar os campos recebidos
         if (
-            !nome?.trim() ||
-            !cpf?.trim() ||
-            !telefone?.trim() ||
-            !email?.trim() ||
-            !crm?.trim() ||
-            !uf_crm?.trim() ||
+            ![nome, cpf, telefone, email, crm, uf_crm].every(
+                (valor) => typeof valor === "string" && valor.trim()
+            ) ||
             !especialidade_id ||
+            typeof senha !== "string" ||
             !senha
         ) {
             return res.status(400).json({
@@ -316,6 +384,7 @@ router.post("/", autenticarToken, apenasAdmin, async (req, res) => {
         const cpfFormatado = cpf.trim();
         const telefoneFormatado = telefone.trim();
         const especialidadeId = Number(especialidade_id);
+        const fotoPerfil = caminhoDaFoto(req.file);
 
         if (!Number.isInteger(especialidadeId) || especialidadeId <= 0) {
             return res.status(400).json({
@@ -373,18 +442,19 @@ router.post("/", autenticarToken, apenasAdmin, async (req, res) => {
         // 6. Criar o registro profissional na tabela medicos
         const [resultadoMedico] = await conexao.execute(
             `INSERT INTO medicos
-                (usuario_id, crm, uf_crm, especialidade_id)
-             VALUES (?, ?, ?, ?)`,
+                (usuario_id, crm, uf_crm, especialidade_id, foto_perfil)
+             VALUES (?, ?, ?, ?, ?)`,
             [
                 usuarioId,
                 crmFormatado,
                 ufFormatada,
-                especialidadeId
+                especialidadeId,
+                fotoPerfil
             ]
         );
 
         // 7. Confirmar as duas operações
-        await conexao.commit();
+        await confirmarAlteracoesMedico(conexao, req.file);
 
         return res.status(201).json({
             mensagem: "Médico cadastrado com sucesso!",
@@ -395,14 +465,16 @@ router.post("/", autenticarToken, apenasAdmin, async (req, res) => {
                 email: emailFormatado,
                 crm: crmFormatado,
                 uf_crm: ufFormatada,
-                especialidade_id: especialidadeId
+                especialidade_id: especialidadeId,
+                foto_perfil: fotoPerfil,
+                foto: fotoPerfil
             }
         });
 
     } catch (error) {
         // Desfazer as operações se alguma delas falhar
         if (conexao) {
-            await conexao.rollback();
+            await conexao.rollback().catch((erro) => console.error("Erro no rollback:", erro));
         }
 
         console.error("Erro ao cadastrar médico:", error);
@@ -428,7 +500,7 @@ router.post("/", autenticarToken, apenasAdmin, async (req, res) => {
 
 
 /* ---------- EDITAR MÉDICO ---------- */
-router.put("/:id", autenticarToken, apenasAdmin, async (req, res) => {
+router.put("/:id", autenticarToken, apenasAdmin, receberFoto, async (req, res) => {
     let conexao;
 
     try {
@@ -443,7 +515,7 @@ router.put("/:id", autenticarToken, apenasAdmin, async (req, res) => {
             uf_crm,
             especialidade_id,
             senha
-        } = req.body;
+        } = req.body ?? {};
 
         // 1. Validar o ID do médico
         if (!Number.isInteger(id) || id <= 0) {
@@ -454,12 +526,9 @@ router.put("/:id", autenticarToken, apenasAdmin, async (req, res) => {
 
         // 2. Validar os campos obrigatórios
         if (
-            !nome?.trim() ||
-            !email?.trim() ||
-            !telefone?.trim() ||
-            !cpf?.trim() ||
-            !crm?.trim() ||
-            !uf_crm?.trim() ||
+            ![nome, email, telefone, cpf, crm, uf_crm].every(
+                (valor) => typeof valor === "string" && valor.trim()
+            ) ||
             especialidade_id === undefined ||
             especialidade_id === null ||
             especialidade_id === ""
@@ -575,12 +644,14 @@ router.put("/:id", autenticarToken, apenasAdmin, async (req, res) => {
             `UPDATE medicos
              SET crm = ?,
                  uf_crm = ?,
-                 especialidade_id = ?
+                 especialidade_id = ?,
+                 foto_perfil = COALESCE(?, foto_perfil)
              WHERE id = ?`,
             [
                 crmFormatado,
                 ufFormatada,
                 especialidadeId,
+                caminhoDaFoto(req.file),
                 id
             ]
         );
@@ -597,14 +668,14 @@ router.put("/:id", autenticarToken, apenasAdmin, async (req, res) => {
             );
         }
 
-        // 14. Confirmar todas as alterações
-        await conexao.commit();
-
-        // 15. Buscar os dados atualizados sem retornar a senha
+        // 14. Buscar os dados atualizados sem retornar a senha
         const [resultado] = await conexao.execute(
             `${SELECT_MEDICO} WHERE m.id = ?`,
             [id]
         );
+
+        // 15. Confirmar todas as alterações
+        await confirmarAlteracoesMedico(conexao, req.file);
 
         return res.status(200).json({
             mensagem: "Médico atualizado com sucesso!",
@@ -614,7 +685,7 @@ router.put("/:id", autenticarToken, apenasAdmin, async (req, res) => {
     } catch (error) {
         // Desfazer alterações caso alguma operação falhe
         if (conexao) {
-            await conexao.rollback();
+            await conexao.rollback().catch((erro) => console.error("Erro no rollback:", erro));
         }
 
         console.error("Erro ao editar médico:", error);
