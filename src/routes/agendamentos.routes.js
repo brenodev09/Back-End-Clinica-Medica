@@ -193,10 +193,18 @@ router.get("/", autenticarToken, async (req, res) => {
             data_inicio,
             data_fim,
             status,
-            proximos_hoje
+            proximos_hoje,
+            proxima
         } = req.query;
 
         const listarProximosHoje = proximos_hoje === "true";
+        const listarProxima = proxima === "true";
+        if (proxima !== undefined && !listarProxima) {
+            return res.status(400).json({ erro: "Filtro proxima inválido." });
+        }
+        if (listarProxima && usuario.tipo !== "paciente") {
+            return res.status(403).json({ erro: "Filtro permitido somente para pacientes." });
+        }
         if (proximos_hoje !== undefined && !listarProximosHoje) {
             return res.status(400).json({ erro: "Filtro proximos_hoje inválido." });
         }
@@ -216,6 +224,7 @@ router.get("/", autenticarToken, async (req, res) => {
 
                 a.medico_id,
                 um.nome AS nome_medico,
+                ${listarProxima ? "um.foto_perfil AS foto_medico, DATE_FORMAT(a.data_hora_inicio, '%Y-%m-%d') AS data_local, DATE_FORMAT(a.data_hora_inicio, '%H:%i') AS horario," : ""}
                 e.nome AS especialidade,
 
                 a.data_hora_inicio,
@@ -348,7 +357,7 @@ router.get("/", autenticarToken, async (req, res) => {
         }
 
         // 8. Ordenar por data e horário
-        if (listarProximosHoje) {
+        if (listarProximosHoje || listarProxima) {
             const { year, month, day, hour, minute, second } = Object.fromEntries(
                 formatoRelogioClinica.formatToParts(new Date()).map(({ type, value }) => [type, value])
             );
@@ -356,15 +365,21 @@ router.get("/", autenticarToken, async (req, res) => {
             const agora = `${hoje} ${hour}:${minute}:${second}`;
 
             // O DATETIME da agenda armazena a hora local da clínica.
-            sql += ` AND a.data_hora_inicio >= ?
-                     AND a.data_hora_inicio < DATE_ADD(DATE(?), INTERVAL 1 DAY)
-                     AND a.status IN ('pendente', 'agendado')`;
-            parametros.push(agora, hoje);
+            sql += ` AND a.status IN ('pendente', 'agendado')`;
+            if (listarProxima) {
+                sql += " AND a.data_hora_inicio > ?";
+                parametros.push(agora);
+            } else {
+                sql += " AND a.data_hora_inicio >= ? AND a.data_hora_inicio < DATE_ADD(DATE(?), INTERVAL 1 DAY)";
+                parametros.push(agora, hoje);
+            }
         }
 
         sql += " ORDER BY a.data_hora_inicio ASC";
         if (listarProximosHoje) {
             sql += ", a.id ASC LIMIT 5";
+        } else if (listarProxima) {
+            sql += ", a.id ASC LIMIT 1";
         }
 
         // 9. Executar consulta

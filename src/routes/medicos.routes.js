@@ -3,6 +3,7 @@ import bcrypt from "bcryptjs"
 import db from "../database.js"
 import { apenasAdmin } from "../middlewares/autorizacao.js"
 import { autenticarToken } from "../middlewares/autenticacao.js"
+import { gerarHorariosDoDia, listarProximasDisponibilidades } from "../services/disponibilidades.service.js"
 
 
 const router = express.Router()
@@ -28,125 +29,7 @@ const SELECT_MEDICO = `
 `
 
 
-/* ---------- HORÁRIOS LIVRES DE UM MÉDICO EM UMA DATA ---------- */
-// data no formato YYYY-MM-DD; devolve [{ inicio, fim }]
-const gerarHorariosDoDia = async (medicoId, data) => {
-    const [ano, mes, dia] = data.split("-").map(Number)
-
-    const dataSelecionada = new Date(Date.UTC(ano, mes - 1, dia))
-    const diaSemana = dataSelecionada.getUTCDay()
-
-    const [disponibilidades] = await db.query(
-        `SELECT hora_inicio, hora_fim, duracao_consulta_minutos, intervalo_minutos
-         FROM disponibilidades_medicos
-         WHERE medico_id = ? AND dia_semana = ? AND ativo = TRUE
-         ORDER BY hora_inicio ASC`,
-        [medicoId, diaSemana]
-    )
-
-    // sem expediente nesse dia: não precisa consultar o resto
-    if (disponibilidades.length === 0) return []
-
-    const inicioDia = `${data} 00:00:00`
-    const proximoDia = new Date(Date.UTC(ano, mes - 1, dia + 1)).toISOString().slice(0, 10)
-    const fimDia = `${proximoDia} 00:00:00`
-
-    const [bloqueios] = await db.query(
-        `SELECT
-            DATE_FORMAT(data_hora_inicio, '%Y-%m-%d %H:%i:%s') AS inicio,
-            DATE_FORMAT(data_hora_fim, '%Y-%m-%d %H:%i:%s') AS fim
-         FROM bloqueios_agenda
-         WHERE medico_id = ? AND ativo = TRUE
-         AND data_hora_inicio < ? AND data_hora_fim > ?`,
-        [medicoId, fimDia, inicioDia]
-    )
-
-    const [agendamentos] = await db.query(
-        `SELECT
-            DATE_FORMAT(data_hora_inicio, '%Y-%m-%d %H:%i:%s') AS inicio,
-            DATE_FORMAT(data_hora_fim, '%Y-%m-%d %H:%i:%s') AS fim
-         FROM agendamentos
-         WHERE medico_id = ? AND status <> 'cancelado'
-         AND data_hora_inicio < ? AND data_hora_fim > ?`,
-        [medicoId, fimDia, inicioDia]
-    )
-
-    const horaParaSegundos = (hora) => {
-        const [h, m, s = 0] = hora.split(":").map(Number)
-        return h * 3600 + m * 60 + s
-    }
-
-    const segundosParaHora = (segundos) => {
-        const h = Math.floor(segundos / 3600)
-        const m = Math.floor((segundos % 3600) / 60)
-        const s = segundos % 60
-
-        return [h, m, s].map(v => String(v).padStart(2, "0")).join(":")
-    }
-
-    // comparação dos períodos no formato YYYY-MM-DD HH:mm:ss
-    const existeConflito = (inicio, fim, periodos) =>
-        periodos.some(p => p.inicio < fim && p.fim > inicio)
-
-    // o servidor deve utilizar o fuso horário da clínica
-    const agora = new Date()
-
-    const momentoAtual = [
-        [
-            agora.getFullYear(),
-            String(agora.getMonth() + 1).padStart(2, "0"),
-            String(agora.getDate()).padStart(2, "0")
-        ].join("-"),
-        [agora.getHours(), agora.getMinutes(), agora.getSeconds()]
-            .map(v => String(v).padStart(2, "0"))
-            .join(":")
-    ].join(" ")
-
-    const horarios = []
-
-    for (const disp of disponibilidades) {
-        const inicio = horaParaSegundos(disp.hora_inicio)
-        const fim = horaParaSegundos(disp.hora_fim)
-        const duracao = Number(disp.duracao_consulta_minutos) * 60
-        const intervalo = Number(disp.intervalo_minutos) * 60
-
-        // proteção contra configurações inválidas
-        if (
-            !Number.isInteger(duracao) ||
-            duracao <= 0 ||
-            !Number.isInteger(intervalo) ||
-            intervalo < 0
-        ) {
-            continue
-        }
-
-        let atual = inicio
-
-        while (atual + duracao <= fim) {
-            const inicioConsulta = `${data} ${segundosParaHora(atual)}`
-            const fimConsulta = `${data} ${segundosParaHora(atual + duracao)}`
-
-            const passado = inicioConsulta <= momentoAtual
-            const bloqueado = existeConflito(inicioConsulta, fimConsulta, bloqueios)
-            const ocupado = existeConflito(inicioConsulta, fimConsulta, agendamentos)
-
-            if (!passado && !bloqueado && !ocupado) {
-                horarios.push({ inicio: inicioConsulta, fim: fimConsulta })
-            }
-
-            atual += duracao + intervalo
-        }
-    }
-
-    horarios.sort((a, b) => a.inicio.localeCompare(b.inicio))
-
-    // remove duplicidades
-    return horarios.filter(
-        (h, i, lista) => i === 0 || h.inicio !== lista[i - 1].inicio
-    )
-}
-
-// procura o primeiro horário livre nos próximos dias (hoje incluído)
+// Busca o primeiro horário livre em até 14 dias, incluindo hoje.
 const DIAS_BUSCA_HORARIO = 14
 
 const buscarProximoHorario = async (medicoId) => {
@@ -239,6 +122,50 @@ router.get("/especialidade/:especialidadeId", autenticarToken, async (req, res) 
         })
     }
 })
+
+
+const periodosDisponiveis = ["todos", "hoje", "amanha", "semana"]
+
+function inteiroPositivo(valor, maximo) {
+    if (typeof valor !== "string" || !/^\d+$/.test(valor)) return null
+    const numero = Number(valor)
+    return Number.isSafeInteger(numero) && numero > 0 && numero <= maximo ? numero : null
+}
+
+router.get("/proximas-disponibilidades", autenticarToken, async (req, res) => {
+    const {
+        periodo = "todos",
+        especialidade_id,
+        medico_id,
+        limite: limiteQuery = "20",
+        pagina: paginaQuery = "1"
+    } = req.query
+
+    if (!periodosDisponiveis.includes(periodo)) {
+        return res.status(400).json({ erro: "O período deve ser todos, hoje, amanha ou semana." })
+    }
+
+    const especialidadeId = especialidade_id === undefined ? undefined : inteiroPositivo(especialidade_id, 2147483647)
+    const medicoId = medico_id === undefined ? undefined : inteiroPositivo(medico_id, 2147483647)
+    if (especialidadeId === null || medicoId === null) {
+        return res.status(400).json({ erro: "Informe IDs positivos para especialidade_id e medico_id." })
+    }
+
+    const limite = inteiroPositivo(limiteQuery, 100)
+    const pagina = inteiroPositivo(paginaQuery, Number.MAX_SAFE_INTEGER / 100)
+    if (limite === null || pagina === null) {
+        return res.status(400).json({ erro: "Informe uma página inteira positiva e um limite entre 1 e 100." })
+    }
+
+    try {
+        const resultado = await listarProximasDisponibilidades({ periodo, especialidadeId, medicoId, limite, pagina })
+        return res.json(resultado)
+    } catch (error) {
+        console.error("Erro ao listar próximas disponibilidades:", error)
+        return res.status(500).json({ erro: "Erro interno ao listar próximas disponibilidades." })
+    }
+})
+
 
 
 /* ---------- GERAR HORÁRIOS DISPONÍVEIS ---------- */
