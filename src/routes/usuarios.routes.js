@@ -252,10 +252,12 @@ router.get("/pacientes", autenticarToken, autorizarAdmin, async (req, res) => {
     }
 })
 
+const idPacienteValido = (id) => /^[1-9]\d*$/.test(id) && Number(id) <= 2147483647
+
 // Perfil do paciente e agenda para consulta administrativa.
 router.get("/pacientes/:id", autenticarToken, autorizarAdmin, async (req, res) => {
     const { id } = req.params
-    if (!/^[1-9]\d*$/.test(id) || Number(id) > 2147483647) {
+    if (!idPacienteValido(id)) {
         return res.status(400).json({ erro: "ID do paciente inválido." })
     }
 
@@ -711,31 +713,36 @@ router.put("/:id/foto", autenticarToken, apenasDonoOuAdmin, receberFoto, async (
 })
 
 
-// "excluir" conta: apenas desativa (ativo = false). Os dados ficam no banco
-// e o login já bloqueia contas desativadas.
-router.delete("/:id", autenticarToken, apenasDonoOuAdmin, async (req, res) => {
-    try {
-        const [resultado] = await db.query(
-            "update usuarios set ativo = false where id = ?",
-            [req.params.id]
-        )
-
-        if (resultado.affectedRows === 0) {
-            return res.status(404).json({
-                erro: "Usuário não encontrado"
-            })
+// Desativa a conta sem apagar o cadastro ou seus agendamentos.
+function desativarUsuario(somentePaciente = false) {
+    return async (req, res) => {
+        const { id } = req.params
+        if (somentePaciente && !idPacienteValido(id)) {
+            return res.status(400).json({ erro: "ID do paciente inválido." })
         }
 
-        return res.json({
-            mensagem: "Conta desativada com sucesso"
-        })
+        try {
+            const escopo = somentePaciente ? " AND tipo = 'paciente'" : ""
+            const [resultado] = await db.execute(
+                `UPDATE usuarios SET ativo = FALSE WHERE id = ?${escopo}`,
+                [id]
+            )
 
-    } catch (error) {
-        console.error(error)
-        return res.status(500).json({
-            erro: "Erro ao excluir a conta"
-        })
+            if (resultado.affectedRows === 0) {
+                return res.status(404).json({
+                    erro: somentePaciente ? "Paciente não encontrado." : "Usuário não encontrado"
+                })
+            }
+
+            return res.json({ mensagem: "Conta desativada com sucesso" })
+        } catch (error) {
+            console.error("Erro ao desativar conta:", error.code ?? error.name)
+            return res.status(500).json({ erro: "Não foi possível desativar a conta." })
+        }
     }
-})
+}
+
+router.delete("/pacientes/:id", autenticarToken, autorizarAdmin, desativarUsuario(true))
+router.delete("/:id", autenticarToken, apenasDonoOuAdmin, desativarUsuario())
 
 export default router
