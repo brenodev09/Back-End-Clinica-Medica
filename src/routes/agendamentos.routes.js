@@ -3,18 +3,14 @@ import express from "express";
 import db from "../database.js";
 import { autenticarToken } from "../middlewares/autenticacao.js";
 
-const router = express.Router();
+import {
+    CAMPOS_MEDICO_AGENDAMENTO_SQL,
+    JOINS_MEDICO_AGENDAMENTO_SQL,
+    STATUS_AGENDAMENTOS_ABERTOS_SQL,
+    dataHoraAtualClinica
+} from "../services/agendamentosConsulta.service.js";
 
-const formatoRelogioClinica = new Intl.DateTimeFormat("pt-BR", {
-    timeZone: "America/Sao_Paulo",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-    hourCycle: "h23"
-});
+const router = express.Router();
 
 // Formato aceito: YYYY-MM-DD HH:mm:ss
 const formatoDataHora =
@@ -223,10 +219,9 @@ router.get("/", autenticarToken, async (req, res) => {
                 up.telefone AS telefone_paciente,
 
                 a.medico_id,
-                um.nome AS nome_medico,
-                COALESCE(m.foto_perfil, um.foto_perfil) AS foto_medico,
+                ${CAMPOS_MEDICO_AGENDAMENTO_SQL},
                 ${listarProxima ? "DATE_FORMAT(a.data_hora_inicio, '%Y-%m-%d') AS data_local, DATE_FORMAT(a.data_hora_inicio, '%H:%i') AS horario," : ""}
-                e.nome AS especialidade,
+
 
                 a.data_hora_inicio,
                 ${listarProximosHoje ? "DATE_FORMAT(a.data_hora_inicio, '%H:%i') AS horario," : ""}
@@ -241,14 +236,8 @@ router.get("/", autenticarToken, async (req, res) => {
             INNER JOIN usuarios up
                 ON up.id = a.paciente_id
 
-            INNER JOIN medicos m
-                ON m.id = a.medico_id
+            ${JOINS_MEDICO_AGENDAMENTO_SQL}
 
-            INNER JOIN usuarios um
-                ON um.id = m.usuario_id
-
-            INNER JOIN especialidades e
-                ON e.id = m.especialidade_id
 
             WHERE 1 = 1
         `;
@@ -359,14 +348,12 @@ router.get("/", autenticarToken, async (req, res) => {
 
         // 8. Ordenar por data e horário
         if (listarProximosHoje || listarProxima) {
-            const { year, month, day, hour, minute, second } = Object.fromEntries(
-                formatoRelogioClinica.formatToParts(new Date()).map(({ type, value }) => [type, value])
-            );
-            const hoje = `${year}-${month}-${day}`;
-            const agora = `${hoje} ${hour}:${minute}:${second}`;
+            const agora = dataHoraAtualClinica();
+            const hoje = agora.slice(0, 10);
+
 
             // O DATETIME da agenda armazena a hora local da clínica.
-            sql += ` AND a.status IN ('pendente', 'agendado')`;
+            sql += ` AND a.status IN (${STATUS_AGENDAMENTOS_ABERTOS_SQL})`;
             if (listarProxima) {
                 sql += " AND a.data_hora_inicio > ?";
                 parametros.push(agora);

@@ -9,6 +9,13 @@ import { apenasAdmin as autorizarAdmin } from "../middlewares/autorizacao.js"
 // AJUSTE o caminho se o seu multer.js estiver em outra pasta
 import upload, { pastaUsuarios } from "../config/multer.js"
 
+import {
+    CAMPOS_MEDICO_AGENDAMENTO_SQL,
+    JOINS_MEDICO_AGENDAMENTO_SQL,
+    STATUS_AGENDAMENTOS_ABERTOS_SQL,
+    dataHoraAtualClinica
+} from "../services/agendamentosConsulta.service.js"
+
 const router = express.Router()
 
 // Colunas que podem ser devolvidas ao cliente (nunca incluir a senha)
@@ -242,6 +249,63 @@ router.get("/pacientes", autenticarToken, autorizarAdmin, async (req, res) => {
     } catch (error) {
         console.error("Erro ao listar pacientes:", error.code ?? error.name)
         return res.status(500).json({ erro: "Não foi possível carregar os pacientes." })
+    }
+})
+
+// Perfil do paciente e agenda para consulta administrativa.
+router.get("/pacientes/:id", autenticarToken, autorizarAdmin, async (req, res) => {
+    const { id } = req.params
+    if (!/^[1-9]\d*$/.test(id) || Number(id) > 2147483647) {
+        return res.status(400).json({ erro: "ID do paciente inválido." })
+    }
+
+    res.set("Cache-Control", "no-store")
+
+    try {
+        const [[paciente]] = await db.execute(`
+            SELECT id, nome, email, cpf, telefone, foto_perfil, sexo,
+                   DATE_FORMAT(data_nascimento, '%Y-%m-%d') AS data_nascimento,
+                   CASE WHEN ativo <> 0 THEN 'ativo' ELSE 'inativo' END AS status
+            FROM usuarios
+            WHERE id = ? AND tipo = 'paciente'
+        `, [Number(id)])
+
+        if (!paciente) {
+            return res.status(404).json({ erro: "Paciente não encontrado." })
+        }
+
+        const cpf = apenasDigitos(paciente.cpf)
+        paciente.cpf = cpf.length === 11 ? `***.${cpf.slice(3, 6)}.${cpf.slice(6, 9)}-**` : null
+
+        const [consultas] = await db.execute(`
+            SELECT a.id, a.status, ${CAMPOS_MEDICO_AGENDAMENTO_SQL},
+                   DATE_FORMAT(a.data_hora_inicio, '%Y-%m-%d') AS data_local,
+                   DATE_FORMAT(a.data_hora_inicio, '%H:%i') AS horario,
+                   (a.status IN (${STATUS_AGENDAMENTOS_ABERTOS_SQL}) AND a.data_hora_inicio > ?) AS proxima
+            FROM agendamentos a
+            ${JOINS_MEDICO_AGENDAMENTO_SQL}
+            WHERE a.paciente_id = ?
+            ORDER BY a.data_hora_inicio, a.id
+        `, [dataHoraAtualClinica(), paciente.id])
+
+        const proximas = []
+        const historico = []
+        let concluidas = 0
+        for (const { proxima, ...consulta } of consultas) {
+            if (consulta.status === "concluido") concluidas += 1
+            if (proxima) proximas.push(consulta)
+            else historico.push(consulta)
+        }
+
+        return res.json({
+            paciente: comUrlDaFoto(req, paciente),
+            indicadores: { total: consultas.length, concluidas, proximas: proximas.length },
+            proximas,
+            historico: historico.reverse()
+        })
+    } catch (error) {
+        console.error("Erro ao consultar o perfil do paciente:", error.code ?? error.name)
+        return res.status(500).json({ erro: "Não foi possível carregar o perfil do paciente." })
     }
 })
 
