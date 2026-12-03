@@ -354,6 +354,48 @@ router.post("/login", async (req, res) => {
 })
 
 
+router.put("/me/senha", autenticarToken, apenasAdmin, async (req, res) => {
+    const { senha_atual: senhaAtual, nova_senha: novaSenha } = req.body ?? {}
+
+    if (typeof senhaAtual !== "string" || !senhaAtual || typeof novaSenha !== "string" || novaSenha.length < 8) {
+        return res.status(400).json({ erro: "Informe a senha atual e uma nova senha com pelo menos 8 caracteres." })
+    }
+    if (Buffer.byteLength(novaSenha, "utf8") > 72) {
+        return res.status(400).json({ erro: "A nova senha excede o limite de 72 bytes." })
+    }
+
+    try {
+        const id = req.usuario.id
+        const [[admin]] = await db.execute(
+            "SELECT senha FROM usuarios WHERE id = ? AND tipo = 'admin' AND ativo = TRUE",
+            [id]
+        )
+        if (!admin) {
+            return res.status(403).json({ erro: "Conta administrativa indisponível." })
+        }
+        if (!await bcrypt.compare(senhaAtual, admin.senha)) {
+            return res.status(400).json({ erro: "A senha atual está incorreta." })
+        }
+        if (await bcrypt.compare(novaSenha, admin.senha)) {
+            return res.status(400).json({ erro: "Escolha uma senha diferente da atual." })
+        }
+
+        const senhaHash = await bcrypt.hash(novaSenha, 10)
+        const [resultado] = await db.execute(
+            "UPDATE usuarios SET senha = ? WHERE id = ? AND tipo = 'admin' AND ativo = TRUE AND BINARY senha = ?",
+            [senhaHash, id, admin.senha]
+        )
+        if (resultado.affectedRows === 0) {
+            return res.status(409).json({ erro: "A conta mudou durante o envio. Tente novamente." })
+        }
+
+        return res.json({ mensagem: "Senha alterada com sucesso." })
+    } catch (error) {
+        console.error("Erro ao alterar a senha do administrador:", error.code ?? error.name)
+        return res.status(500).json({ erro: "Não foi possível alterar a senha." })
+    }
+})
+
 // edição dos dados do usuario
 // (CPF, tipo e ativo não são editados por aqui; a foto tem rota própria)
 router.put("/:id", autenticarToken, apenasDonoOuAdmin, async (req, res) => {
@@ -388,6 +430,10 @@ router.put("/:id", autenticarToken, apenasDonoOuAdmin, async (req, res) => {
         const parametros = [nome, email]
 
         if (senha) {
+            const [[conta]] = await db.execute("SELECT tipo FROM usuarios WHERE id = ?", [id])
+            if (conta?.tipo === "admin") {
+                return res.status(403).json({ erro: "Altere a senha administrativa pelo menu Segurança e senha." })
+            }
             if (senha.length < 8) {
                 return res.status(400).json({
                     erro: "A senha deve ter no mínimo 8 caracteres"

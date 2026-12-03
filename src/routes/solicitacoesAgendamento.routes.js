@@ -224,6 +224,7 @@ router.get("/", autenticarToken, async (req, res) => {
             up.nome AS nome_paciente,
             a.medico_id,
             um.nome AS nome_medico,
+            COALESCE(m.foto_perfil, um.foto_perfil) AS foto_medico,
             e.nome AS especialidade,
             a.data_hora_inicio,
             a.data_hora_fim,
