@@ -5,6 +5,7 @@ import fs from "fs"
 import path from "path"
 import db from "../database.js"
 import { autenticarToken } from "../middlewares/autenticacao.js"
+import { apenasAdmin as autorizarAdmin } from "../middlewares/autorizacao.js"
 // AJUSTE o caminho se o seu multer.js estiver em outra pasta
 import upload, { pastaUsuarios } from "../config/multer.js"
 
@@ -156,6 +157,91 @@ router.get("/", autenticarToken, apenasAdmin, async (req, res) => {
         return res.status(500).json({
             erro: "Erro ao listar os usuários."
         })
+    }
+})
+
+// Lista pacientes e indicadores para o gerenciamento administrativo.
+router.get("/pacientes", autenticarToken, autorizarAdmin, async (req, res) => {
+    const { busca = "", status = "todos", pagina = "1", limite = "20" } = req.query
+    if (
+        typeof busca !== "string" || busca.length > 150 ||
+        !["todos", "ativo", "inativo"].includes(status) ||
+        typeof pagina !== "string" || !/^[1-9]\d*$/.test(pagina) || Number(pagina) > 2147483647 ||
+        typeof limite !== "string" || !/^[1-9]\d*$/.test(limite) || Number(limite) > 100
+    ) {
+        return res.status(400).json({ erro: "Parâmetros inválidos para listar pacientes." })
+    }
+
+    const filtros = []
+    const parametros = []
+    if (status !== "todos") {
+        filtros.push("(COALESCE(ativo, 0) <> 0) = ?")
+        parametros.push(status === "ativo" ? 1 : 0)
+    }
+
+    const termo = busca.trim()
+    if (termo) {
+        const padrao = `%${termo.replace(/[!%_]/g, "!$&")}%`
+        const campos = ["nome LIKE ? ESCAPE '!'", "email LIKE ? ESCAPE '!'"]
+        parametros.push(padrao, padrao)
+
+        const cpf = apenasDigitos(termo)
+        if (/^[\d.\s-]+$/.test(termo) && cpf) {
+            campos.push("REPLACE(REPLACE(REPLACE(cpf, '.', ''), '-', ''), ' ', '') LIKE ?")
+            parametros.push(`%${cpf}%`)
+        }
+        filtros.push(`(${campos.join(" OR ")})`)
+    }
+
+    const tamanhoPagina = Number(limite)
+    const offset = (Number(pagina) - 1) * tamanhoPagina
+
+    try {
+        const [linhas] = await db.execute(`
+            WITH pacientes AS (
+                SELECT id, nome, email, foto_perfil, ativo,
+                       (${filtros.join(" AND ") || "TRUE"}) AS corresponde
+                FROM usuarios
+                WHERE tipo = 'paciente'
+            ),
+            contagens AS (
+                SELECT COUNT(*) AS total,
+                       COUNT(CASE WHEN ativo <> 0 THEN 1 END) AS ativos,
+                       COUNT(CASE WHEN corresponde THEN 1 END) AS resultados
+                FROM pacientes
+            ),
+            pagina_pacientes AS (
+                SELECT id, nome, email, foto_perfil, ativo
+                FROM pacientes
+                WHERE corresponde
+                ORDER BY nome, id
+                LIMIT ? OFFSET ?
+            )
+            SELECT p.id, p.nome, p.email, p.foto_perfil,
+                   CASE WHEN p.ativo <> 0 THEN 'ativo' ELSE 'inativo' END AS status,
+                   (SELECT COUNT(*) FROM agendamentos a WHERE a.paciente_id = p.id) AS consultas,
+                   c.total, c.ativos, c.resultados
+            FROM contagens c
+            LEFT JOIN pagina_pacientes p ON TRUE
+            ORDER BY p.nome, p.id
+        `, [...parametros, tamanhoPagina, offset])
+
+        const { total, ativos, resultados } = linhas[0]
+        const pacientes = linhas
+            .filter(({ id }) => id !== null)
+            .map(({ id, nome, email, foto_perfil, status, consultas }) =>
+                comUrlDaFoto(req, { id, nome, email, foto_perfil, status, consultas })
+            )
+
+        res.set("Cache-Control", "no-store")
+        return res.json({
+            pacientes,
+            indicadores: { total, ativos },
+            paginacao: { pagina: Number(pagina), limite: tamanhoPagina, total: resultados }
+        })
+    } catch (error) {
+        console.error("Erro ao listar pacientes:", error.code ?? error.name)
+        return res.status(500).json({ erro: "Não foi possível carregar os pacientes." })
     }
 })
 
