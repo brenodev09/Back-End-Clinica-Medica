@@ -217,6 +217,7 @@ router.get("/", autenticarToken, async (req, res) => {
                 up.nome AS nome_paciente,
                 up.email AS email_paciente,
                 up.telefone AS telefone_paciente,
+                ${usuario.tipo === "admin" ? "up.foto_perfil AS foto_paciente," : ""}
 
                 a.medico_id,
                 ${CAMPOS_MEDICO_AGENDAMENTO_SQL},
